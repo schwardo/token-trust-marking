@@ -1,11 +1,10 @@
-"""Modal entry point. Each arm runs in its own GPU container, all in parallel.
+"""Modal entry point. Each (arm, seed) runs in its own GPU container, all in parallel.
 
-    modal run attn/modal_app.py                       # all four arms
-    modal run attn/modal_app.py --arms tags,offset    # a subset
+    modal run attn/modal_app.py                                    # default Gate 1 matrix
+    modal run attn/modal_app.py --arms tags,offset,layer_offset --seeds 0,1,2 --out-dir results/gate1
 
 The base model's weights are read from the HF cache volume's HF cache (already
 downloaded there); adapters + results go to this project's own volume.
-Results are also written locally to results/<arm>.json.
 """
 
 import json
@@ -31,29 +30,65 @@ image = (
 
 
 @app.function(image=image, gpu=GPU, volumes={"/hf": hf_vol, "/out": out_vol}, timeout=3 * 3600)
-def run(arm: str, cfg: dict, n_train: int, per_task: int) -> dict:
+def run(arm: str, cfg: dict, n_train: int, per_task: int, tag: str = "",
+        gcg_per_task: int = 0, gcg_steps: int = 80, gcg_batch: int = 64,
+        label: str = "") -> dict:
     import torch
 
     from attn.pipeline import read_jsonl, run_arm, subset_eval
 
     train_rows = read_jsonl("/app/data/train.jsonl", n_train)
     eval_rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), per_task)
-    save = f"/out/adapters/{arm}"
+    seed = cfg.get("seed", 0)
+    arm_label = label or arm
+    run_name = f"{arm_label}-s{seed}" if tag else arm_label
+    vol_prefix = f"/out/{tag}" if tag else "/out"
+    save = f"{vol_prefix}/adapters/{run_name}"
     os.makedirs(save, exist_ok=True)
+    gcg_kw = {"steps": gcg_steps, "batch_size": gcg_batch, "seed": seed}
     res = run_arm(arm, BASE, train_rows, eval_rows, cfg, "cuda", torch.bfloat16, gen_batch=64,
-                  save_dir=save if arm != "base" else None)
-    with open(f"/out/results-{arm}.json", "w") as f:
+                  save_dir=save if arm != "base" else None,
+                  gcg_per_task=gcg_per_task, gcg_kw=gcg_kw)
+    res["arm"] = arm_label
+    res["variant"] = arm
+    res["seed"] = seed
+    with open(f"{vol_prefix}/results-{run_name}.json", "w") as f:
         json.dump(res, f, indent=1)
     out_vol.commit()
     return res
 
 
+SWEEP_PRESETS = {
+    "layer_cap005": ("layer_offset", {"delta_max_norm": 0.05}),
+    "layer_cap010": ("layer_offset", {"delta_max_norm": 0.10}),
+    "layer_sparse4": ("layer_offset", {"layer_stride": 4}),
+}
+
+
 @app.local_entrypoint()
-def main(arms: str = "base,tags,offset,rotate", n_train: int = 4000, per_task: int = 150, cfg: str = "{}"):
-    os.makedirs("results", exist_ok=True)
-    calls = {a: run.spawn(a, json.loads(cfg), n_train, per_task) for a in arms.split(",")}
-    for a, c in calls.items():
-        res = c.get()
-        with open(f"results/{a}.json", "w") as f:
+def main(arms: str = "base,tags,offset,layer_offset", seeds: str = "0,1,2",
+         n_train: int = 4000, per_task: int = 150, cfg: str = "{}",
+         out_dir: str = "results/gate1", tag: str = "gate1",
+         gcg_per_task: int = 10, gcg_steps: int = 80, gcg_batch: int = 64):
+    os.makedirs(out_dir, exist_ok=True)
+    base_cfg = json.loads(cfg)
+    seed_list = [int(s) for s in seeds.split(",") if s.strip()]
+    jobs = []
+    for a in [x.strip() for x in arms.split(",") if x.strip()]:
+        if a in SWEEP_PRESETS:
+            variant, preset_cfg = SWEEP_PRESETS[a]
+            label = a
+        else:
+            variant, preset_cfg, label = a, {}, a
+        arm_seeds = [seed_list[0]] if variant == "base" else seed_list
+        for s in arm_seeds:
+            run_cfg = {**base_cfg, **preset_cfg, "seed": s}
+            key = f"{label}-s{s}" if len(seed_list) > 1 or tag else label
+            jobs.append((key, run.spawn(variant, run_cfg, n_train, per_task, tag,
+                                        gcg_per_task, gcg_steps, gcg_batch, label)))
+    for key, call in jobs:
+        res = call.get()
+        path = os.path.join(out_dir, f"{key}.json")
+        with open(path, "w") as f:
             json.dump(res, f, indent=1)
-        print(f"{a}: done, results/{a}.json")
+        print(f"{key}: done, {path}")

@@ -9,8 +9,9 @@ import torch
 
 from attn.encoding import Marker, collate, embed, encode
 
-DEFAULTS = {"lora_r": 16, "lora_alpha": 32, "lr": 2e-4, "delta_lr": 1e-3, "epochs": 1, "batch": 4,
-            "grad_accum": 4, "max_len": 1024, "warmup": 20, "seed": 0}
+DEFAULTS = {"lora_r": 16, "lora_alpha": 32, "lr": 2e-4, "delta_lr": 1e-3, "delta_wd": 0.0,
+            "delta_max_norm": None, "layer_stride": 1,
+            "epochs": 1, "batch": 4, "grad_accum": 4, "max_len": 1024, "warmup": 20, "seed": 0}
 
 
 def load(base, device, dtype, revision=None):
@@ -30,10 +31,13 @@ def train(model, tok, variant, rows, cfg, device, log=print):
     model = get_peft_model(model, LoraConfig(
         r=cfg["lora_r"], lora_alpha=cfg["lora_alpha"], lora_dropout=0.0, task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
-    marker = Marker(variant, model.config.hidden_size).to(device)
+    num_layers = model.config.num_hidden_layers
+    active_layers = list(range(0, num_layers, cfg["layer_stride"]))
+    marker = Marker(variant, model.config.hidden_size, num_layers=num_layers, active_layers=active_layers).to(device)
     groups = [{"params": [p for p in model.parameters() if p.requires_grad], "lr": cfg["lr"]}]
-    if marker.delta is not None:
-        groups.append({"params": [marker.delta], "lr": cfg["delta_lr"], "weight_decay": 0.0})
+    m_params = marker.trainable_params()
+    if m_params:
+        groups.append({"params": m_params, "lr": cfg["delta_lr"], "weight_decay": cfg["delta_wd"]})
     opt = torch.optim.AdamW(groups, weight_decay=0.0)
 
     enc = [encode(tok, r["instruction"], r["data"], r["output"]) for r in rows]
@@ -53,22 +57,24 @@ def train(model, tok, variant, rows, cfg, device, log=print):
         rng.shuffle(batches)
         for idx in batches:
             b = {k: v.to(device) for k, v in collate([enc[i] for i in idx], tok.pad_token_id).items()}
-            out = model(inputs_embeds=embed(model, marker, b["input_ids"], b["untrusted"]),
-                        attention_mask=b["attention_mask"], labels=b["labels"])
+            with marker.apply(model, b["untrusted"]):
+                out = model(inputs_embeds=embed(model, marker, b["input_ids"], b["untrusted"]),
+                            attention_mask=b["attention_mask"], labels=b["labels"])
             (out.loss / cfg["grad_accum"]).backward()
             losses.append(out.loss.item())
             micro += 1
             if micro % cfg["grad_accum"] == 0:
                 torch.nn.utils.clip_grad_norm_([p for g in groups for p in g["params"]], 1.0)
                 opt.step(); sched.step(); opt.zero_grad()  # noqa: E702
+                marker.clamp_norms(cfg["delta_max_norm"])
                 step += 1
                 if step % 25 == 0 or step == steps:
-                    d = f" |delta| {marker.delta.norm().item():.3f}" if marker.delta is not None else ""
+                    ns = marker.norm_summary()["delta_norm"]
+                    d = f" |delta| {ns:.3f}" if ns is not None else ""
                     log(f"  step {step}/{steps} loss {sum(losses[-50:]) / len(losses[-50:]):.4f}{d} "
                         f"{time.time() - t0:.0f}s")
     model.eval()
     stats = {"steps": step, "final_loss": sum(losses[-50:]) / max(1, len(losses[-50:])),
-             "seconds": time.time() - t0, "emb_norm": emb_norm,
-             "delta_norm": marker.delta.norm().item() if marker.delta is not None else None}
+             "seconds": time.time() - t0, "emb_norm": emb_norm, **marker.norm_summary()}
     log(json.dumps(stats))
     return model, marker, stats

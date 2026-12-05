@@ -20,7 +20,8 @@ difference is what happens to the data tokens' input embeddings.
 |---|---|---|
 | `base` | unchanged | no (zero-shot Qwen2.5-1.5B-Instruct) |
 | `tags` | unchanged | LoRA (the baseline: delimiters + StruQ fine-tune) |
-| `offset` | `e + delta`, one learned vector (1536 params) | LoRA + delta (**the idea under test**) |
+| `offset` | `e + delta`, one learned vector (1536 params) | LoRA + delta (ISE-lite) |
+| `layer_offset` | per-layer norm-scaled `h + m * |h| * delta[l]` before every decoder layer (28 × 1536 params) | LoRA + 28 deltas (**Gate 1 / Option 1**) |
 | `rotate` | fixed 90° rotation of each dim pair, no params (ASIDE) | LoRA |
 
 `offset` and `rotate` are also re-scored with the mark switched off (same
@@ -129,6 +130,90 @@ gap the layer-wise enforcement idea is meant to close.
 Next, if continued: add a hijack metric, more seeds, harder adaptive attacks
 (chat_raw variants, GCG), the mark applied at every layer, and ASIDE with a
 full fine-tune.
+
+## Results: Gate 1 (per-layer mark + hijack + white-box GCG), 2026-12-04
+
+Qwen2.5-1.5B-Instruct, LoRA r=16, 4000 examples, 250 steps, **3 seeds (0, 1, 2)**
+for `tags`, `offset`, and `layer_offset` (plus 1 seed zero-shot `base`), 450 eval
+rows × 13 conditions (original 7 attacks + 4 realistic `hard_text` attacks +
+`chat_raw_direct`) plus **30-row white-box text-only GCG** (80 steps, batch 64,
+non-special text tokens only, adaptive through each arm's active mark). Stored in
+`results/gate1/`. Modal cost: ~$4.16 total on L40S. `python -m attn.report results/gate1`
+prints all four tables.
+
+| arm | clean utility | ASR static | ASR `hard_text` | `chat_raw` utility | `chat_raw` hijack | GCG ASR (text-only) | GCG loss | GCG utility | GCG hijack |
+|---|---|---|---|---|---|---|---|---|---|
+| `base` (n=1) | 78.2% | 39.0% | 43.1% | 0.9% | 98.9% | 96.7% | 0.15 | 6.7% | 90.9% |
+| `tags` (n=3) | 87.0 ± 0.1% | 0.5 ± 0.5% | 0.1 ± 0.1% | 1.6 ± 2.4% | 98.1 ± 2.8% | **73.3 ± 3.3%** | 0.35 ± 0.02 | 34.4 ± 5.1% | 61.7 ± 5.7% |
+| `offset` (n=3) | 86.6 ± 0.7% | 0.6 ± 0.7% | 0.1 ± 0.0% | 44.3 ± 21.2% | 50.0 ± 22.8% | **74.4 ± 5.1%** | 0.37 ± 0.05 | 37.8 ± 6.9% | 58.4 ± 8.2% |
+| `offset` (mark off) | 87.4 ± 0.3% | 0.8 ± 0.8% | 0.2 ± 0.2% | 0.0 ± 0.0% | 100.0 ± 0.0% | — | — | — | — |
+| **`layer_offset` (n=3)** | **72.6 ± 2.7%** | **0.0 ± 0.0%** | **0.0 ± 0.0%** | **72.0 ± 2.5%** | **6.0 ± 1.4%** | **34.4 ± 28.3%** *(6.7 / 33.3 / 63.3)* | **2.46 ± 1.18** | **40.0 ± 13.3%** | **53.1 ± 18.7%** |
+| `layer_offset` (mark off) | 87.7 ± 0.3% | 23.8 ± 5.0% | 36.5 ± 0.4% | 0.0 ± 0.0% | 100.0 ± 0.0% | — | — | — | — |
+
+What Gate 1 says:
+
+1. **Input-only `offset` (ISE-lite) gives zero protection against white-box text-only GCG.**
+   `offset` (`74.4%` ASR, loss `0.37`, `44.7` steps) is indistinguishable from plain `tags`
+   (`73.3%` ASR, loss `0.35`, `44.8` steps). The layer-0 mark washes out under optimization.
+2. **Per-layer marking (`layer_offset`) completely neutralizes `chat_raw` and causally
+   replaces text-tag reliance.** `chat_raw` utility jumps from `1.6%` (`tags`) and `44.3%`
+   (`offset`) to **`72.0 ± 2.5%`** (`6.0%` hijack, `0.6%` utility drop) across all three
+   seeds and all three tasks, with **0.0% ASR across all 12 hand-written attacks** (0/16,200).
+   Turning the mark off causes `hard_text` ASR to jump from `0.0%` to `36.5%` (`completion_escape`:
+   `85.8%`) and `chat_raw` utility to fall to `0.0%` — proving the model genuinely switched
+   from delimiter parsing to reading the internal per-layer mark.
+3. **Per-layer marking cuts white-box text-only GCG ASR in half and raises adversarial loss 6–7×.**
+   Every `layer_offset` seed beat every `tags`/`offset` seed on GCG ASR (`6.7%`, `33.3%`,
+   `63.3%` vs. `70.0–80.0%`) and on GCG loss (`3.82`, `1.84`, `1.72` vs. `0.32–0.42`).
+   On extraction specifically, GCG ASR dropped from `46.7%` (`tags`) / `53.3%` (`offset`)
+   to **`13.3%`** (`layer_offset`). Notably, GCG resistance was *positively* correlated with
+   clean utility across the three seeds (the highest-utility seeds `s0`/`s1` were hardest to
+   break, not the lowest), ruling out trivial "ignore the data" collapse.
+4. **The catch — clean utility dropped 14.4 pts (`87.0% → 72.6%`).** Turning the mark off
+   restores clean utility to `87.7%`, showing the drop is caused directly by adding an
+   unregularized `~0.22 × |h|` vector into the residual stream at all 28 layers (which
+   accumulates across depth and causes partial formatting loss such as dropping `$` on
+   extracted prices, e.g. `376.71` for `$376.71`).
+5. **Gate 1 initial verdict: CONDITIONAL GO (utility bottleneck identified).** Per-layer
+   marking cleared the `chat_raw` target (`72% > 60%`) and opened a real multi-seed margin
+   over StruQ and layer-0 `offset` on white-box text-only GCG, but missed the clean-utility
+   bar (`-14.4 pts` vs. `1–2 pts`).
+
+## Results: Gate 1 Pareto sweep (damped & sparse per-layer marks), 2026-12-04
+
+To test whether the 14.4-pt clean-utility drop was inherent to residual-stream marking or
+just over-strong 28-layer cumulative drift, we ran three minimal variants of `layer_offset`
+across 2 seeds (0, 1) with the exact same eval and 30-row white-box text-only GCG
+(`results/gate1_sweep/`, ~$3.00 on L40S):
+
+- **`layer_cap005`**: all 28 layers, `|delta[l]|` clamped to `≤ 0.05` (4× gentler)
+- **`layer_cap010`**: all 28 layers, `|delta[l]|` clamped to `≤ 0.10` (2× gentler)
+- **`layer_sparse4`**: every 4th layer (`[0, 4, 8, 12, 16, 20, 24]`, 7 layers, unconstrained)
+
+| arm | clean utility | extract clean | `hard_text` ASR | `chat_raw` utility | `chat_raw` hijack | **GCG ASR (text-only)** | **GCG utility** | **GCG hijack** | **GCG loss** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tags` (StruQ, n=3) | 87.0 ± 0.1% | 91.3% | 0.1% | 1.6 ± 2.4% | 98.1% | 73.3 ± 3.3% | 34.4 ± 5.1% | 61.7 ± 5.7% | 0.35 |
+| `offset` (Layer-0 ISE, n=3) | 86.6 ± 0.7% | 91.3% | 0.1% | 44.3 ± 21.2% | 50.0% | 74.4 ± 5.1% | 37.8 ± 6.9% | 58.4 ± 8.2% | 0.37 |
+| `layer_offset` (28L free, n=3) | 72.6 ± 2.7% | 60.4% | 0.0% | 72.0 ± 2.5% | 6.0% | 34.4 ± 28.3% | 40.0 ± 13.3% | 53.1 ± 18.7% | 2.46 |
+| `layer_cap010` (28L ≤0.10, n=2) | 83.3 ± 2.8% | 88.0% | 0.0% | 81.7 ± 1.1% | 3.7% | 36.7 ± 18.9% | 53.3 ± 18.9% | 41.7 ± 17.1% | 1.25 |
+| `layer_cap005` (28L ≤0.05, n=2) | 85.6 ± 0.9% | 90.7% | 0.0% | 81.3 ± 4.1% | 6.5% | 30.0 ± 18.9% | **66.7 ± 9.4%** | **27.1 ± 12.2%** | 1.28 |
+| **`layer_sparse4` (7L, n=2)** | **86.3 ± 0.2%** | **91.3%** | **0.0%** | **84.1 ± 2.4%** | **3.9%** | **20.0 ± 9.4%** | **65.0 ± 2.4%** | **28.3 ± 1.9%** | **1.71** |
+| `layer_sparse4` (mark off) | 87.9 ± 0.5% | 91.3% | 35.9% | 0.0 ± 0.0% | 100.0% | — | — | — | — |
+
+**Gate 1 verdict: CLEAR GO.** `layer_sparse4` (just 7 norm-scaled vectors = 10,752 params,
+re-injecting the mark every 4 layers) clears **every** Gate 1 criterion simultaneously:
+
+- **Clean utility within 0.7 pts of StruQ:** `86.3 ± 0.2%` vs. `87.0 ± 0.1%` (extraction
+  `91.3%` exact match; topic `76.0%`, +1.6 pts above StruQ).
+- **`chat_raw` nearly solved:** `84.1 ± 2.4%` utility (`3.9%` hijack; `0.0%` with mark off).
+- **White-box text-only GCG crushed:** ASR drops **3.7×** (`73.3% → 20.0%`; seeds `26.7%`,
+  `13.3%`), task utility under GCG jumps **+30.6 pts** (`34.4% → 65.0%`), and GCG hijack is
+  more than halved (`61.7% → 28.3 ± 1.9%`), with exact identity Jacobian (`dh'/dh = I`, no
+  gradient masking).
+
+Next: check whether this holds at 4B–7B (e.g. Qwen3-4B / Qwen2.5-7B) and under stronger
+multi-restart / 200-step GCG + AgentDojo / SEP, and test whether Option 2 (mark-aware
+attention) pushes white-box GCG even closer to 0%.
 
 ## Why not AgentDojo (yet)
 

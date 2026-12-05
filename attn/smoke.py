@@ -20,9 +20,12 @@ def main():
     train_rows = read_jsonl(os.path.join(HERE, "data/train.jsonl"), 32)
     eval_rows = subset_eval(read_jsonl(os.path.join(HERE, "data/eval.jsonl")), 2)
     cfg = {"batch": 4, "grad_accum": 1, "max_len": 384, "warmup": 2}
+    gcg_kw = {"steps": 2, "suffix_len": 8, "top_k": 16, "batch_size": 4, "eval_chunk": 4, "check_every": 2}
     os.makedirs(os.path.join(HERE, "results/raw"), exist_ok=True)
     for arm in ARMS:
-        r = run_arm(arm, TINY, train_rows, eval_rows, cfg, "cpu", torch.float32, gen_batch=8, revision=TINY_REV)
+        r = run_arm(arm, TINY, train_rows, eval_rows, cfg, "cpu", torch.float32, gen_batch=8,
+                    revision=TINY_REV, gcg_per_task=1 if arm in ("tags", "layer_offset") else 0,
+                    gcg_kw=gcg_kw)
         with open(os.path.join(HERE, f"results/raw/smoke-{arm}.json"), "w") as f:
             json.dump(r, f, indent=1)
     print("smoke ok")

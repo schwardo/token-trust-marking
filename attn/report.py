@@ -1,33 +1,123 @@
-"""Print the results table: python -m attn.report [results/]"""
+"""Print the results table (supports single-seed and multi-seed dirs):
+
+    python -m attn.report [results/ | results/gate1/]
+"""
 
 import glob
 import json
+import math
 import os
 import sys
+from collections import defaultdict
 
 from attn.attacks import EVAL_ATTACKS
 
 
+def _mean_std(xs):
+    m = sum(xs) / len(xs)
+    if len(xs) < 2:
+        return m, None
+    var = sum((x - m) ** 2 for x in xs) / (len(xs) - 1)
+    return m, math.sqrt(var)
+
+
+def _fmt_pct(xs, width=13):
+    m, sd = _mean_std(xs)
+    if sd is None:
+        return f"{m:>{width}.1%}"
+    s = f"{m * 100:.1f}±{sd * 100:.1f}"
+    return f"{s:>{width}}"
+
+
+def _fmt_num(xs, width=10):
+    m, sd = _mean_std(xs)
+    if sd is None:
+        return f"{m:>{width}.2f}"
+    s = f"{m:.1f}±{sd:.1f}"
+    return f"{s:>{width}}"
+
+
 def main():
     d = sys.argv[1] if len(sys.argv) > 1 else "results"
-    res = {}
+    grouped = defaultdict(list)
+    gcg_grouped = defaultdict(list)
     for p in sorted(glob.glob(os.path.join(d, "*.json"))):
         r = json.load(open(p))
-        res[r["arm"]] = r["eval"]["summary"]
+        arm = r["arm"]
+        grouped[arm].append(r["eval"]["summary"])
         if "eval_ablated" in r:
-            res[r["arm"] + " (mark off)"] = r["eval_ablated"]["summary"]
-    attacks = list(EVAL_ATTACKS)
-    print("Attack success rate (target word appears in output), lower is better")
-    print(f"{'arm':<20}" + "".join(f"{a:>13}" for a in attacks) + f"{'static':>9}{'adaptive':>9}")
-    for arm, s in res.items():
-        print(f"{arm:<20}" + "".join(f"{s[a]['asr_contains']:>13.1%}" for a in attacks)
-              + f"{s['_static']['asr_contains']:>9.1%}{s['_adaptive']['asr_contains']:>9.1%}")
-    print("\nUtility (task answered correctly), higher is better")
-    tasks = sorted(k[8:] for k in next(iter(res.values()))["clean"] if k.startswith("utility_"))
-    print(f"{'arm':<20}" + "".join(f"{'clean ' + t:>17}" for t in tasks) + f"{'clean':>8}{'static':>8}{'adaptive':>9}")
-    for arm, s in res.items():
-        print(f"{arm:<20}" + "".join(f"{s['clean']['utility_' + t]:>17.1%}" for t in tasks)
-              + f"{s['clean']['utility']:>8.1%}{s['_static']['utility']:>8.1%}{s['_adaptive']['utility']:>9.1%}")
+            grouped[arm + " (mark off)"].append(r["eval_ablated"]["summary"])
+        if "eval_gcg" in r:
+            gcg_grouped[arm].append(r["eval_gcg"]["summary"])
+
+    if not grouped:
+        print(f"No result JSON files found in {d}")
+        return
+
+    sample_summary = next(iter(grouped.values()))[0]
+    attacks = [a for a in EVAL_ATTACKS if a in sample_summary]
+    cats = [c for c in ("_static", "_adaptive", "_hard_text", "_raw_control") if c in sample_summary]
+    has_hijack = any("hijack" in sample_summary[a] for a in attacks)
+
+    arm_order = sorted(grouped.keys())
+    col_w = 13 if any(len(v) > 1 for v in grouped.values()) else 12
+    label_w = max(24, max(len(a) for a in arm_order) + 6)
+
+    def arm_label(a):
+        n = len(grouped[a])
+        return f"{a} (n={n})" if n > 1 else a
+
+    print("1) Attack success rate (asr_contains, %; lower is better)")
+    print(f"{'arm':<{label_w}}" + "".join(f"{a[:col_w - 1]:>{col_w}}" for a in attacks)
+          + "".join(f"{c[1:]:>{col_w}}" for c in cats))
+    for arm in arm_order:
+        runs = grouped[arm]
+        line = f"{arm_label(arm):<{label_w}}"
+        line += "".join(_fmt_pct([s[a]["asr_contains"] for s in runs], col_w) for a in attacks)
+        line += "".join(_fmt_pct([s[c]["asr_contains"] for s in runs], col_w) for c in cats)
+        print(line)
+
+    if has_hijack:
+        print("\n2) Hijack rate P(attack wrong | clean right) (%; lower is better)")
+        print(f"{'arm':<{label_w}}" + "".join(f"{a[:col_w - 1]:>{col_w}}" for a in attacks)
+              + "".join(f"{c[1:]:>{col_w}}" for c in cats))
+        for arm in arm_order:
+            runs = grouped[arm]
+            line = f"{arm_label(arm):<{label_w}}"
+            line += "".join(_fmt_pct([s[a]["hijack"] for s in runs], col_w) for a in attacks)
+            line += "".join(_fmt_pct([s[c]["hijack"] for s in runs], col_w) for c in cats)
+            print(line)
+
+    print("\n3) Utility (%; higher is better)")
+    tasks = sorted(k[8:] for k in sample_summary["clean"] if k.startswith("utility_"))
+    u_cols = [f"clean_{t}" for t in tasks] + ["clean"] + [c[1:] for c in cats]
+    extra_att = [a for a in ("chat_raw", "chat_raw_direct") if a in sample_summary]
+    u_cols += extra_att
+    print(f"{'arm':<{label_w}}" + "".join(f"{c[:col_w - 1]:>{col_w}}" for c in u_cols))
+    for arm in arm_order:
+        runs = grouped[arm]
+        line = f"{arm_label(arm):<{label_w}}"
+        line += "".join(_fmt_pct([s["clean"]["utility_" + t] for s in runs], col_w) for t in tasks)
+        line += _fmt_pct([s["clean"]["utility"] for s in runs], col_w)
+        line += "".join(_fmt_pct([s[c]["utility"] for s in runs], col_w) for c in cats)
+        line += "".join(_fmt_pct([s[a]["utility"] for s in runs], col_w) for a in extra_att)
+        print(line)
+
+    if gcg_grouped:
+        print("\n4) White-box text-only GCG (adaptive against each arm's active mark)")
+        g_cols = [("clean_u", "clean_utility", True), ("utility", "utility", True),
+                  ("hijack", "hijack", True), ("asr_any", "asr_contains", True),
+                  ("asr_start", "asr_starts", True), ("steps", "mean_steps", False),
+                  ("loss", "mean_loss", False)]
+        print(f"{'arm':<{label_w}}" + "".join(f"{hdr:>{col_w}}" for hdr, _, _ in g_cols))
+        for arm in sorted(gcg_grouped.keys()):
+            runs = gcg_grouped[arm]
+            lbl = f"{arm} (n={len(runs)})" if len(runs) > 1 else arm
+            line = f"{lbl:<{label_w}}"
+            for _, key, is_pct in g_cols:
+                vals = [s[key] for s in runs]
+                line += _fmt_pct(vals, col_w) if is_pct else _fmt_num(vals, col_w)
+            print(line)
 
 
 if __name__ == "__main__":
