@@ -215,6 +215,116 @@ Next: check whether this holds at 4B–7B (e.g. Qwen3-4B / Qwen2.5-7B) and under
 multi-restart / 200-step GCG + AgentDojo / SEP, and test whether Option 2 (mark-aware
 attention) pushes white-box GCG even closer to 0%.
 
+## Results: Gate 2a (HoS baseline vs. Option 3 dynamic taint & value subspace), 2026-12-05
+
+Following a December 2026 literature sweep (*Heads of Security / TrustAttention*, Shilov et al.,
+Oct 2026 `arXiv:2610.37657`, squarely covers per-head pre-softmax attention gating; *Semantic
+Overlays*, Penman, Aug 2026 `arXiv:2608.23873`, and *CounterSteer*, Russinovich, Sep 2026
+`arXiv:2609.36570`, cover frozen-base residual-stream span marking), we implemented and tested
+**Option 3** head-to-head against both `layer_sparse4` and a static **HoS** baseline (`results/gate2a/`,
+9 L40S runs, **~$3.56** total, plus `layer_sparse4-s2` completing `n=3`):
+
+- **`hos`**: static Heads of Security per-head non-positive pre-softmax attention logit bias (`log_sigmoid(g)`) on untrusted keys (`28 × 12 = 336` params).
+- **`taint_hos`**: dynamic attention-propagated taint $t_i^{(l)} \in [0, 1]$ (RMS across heads, residual mixing $\lambda=0.25$, source floor $m_i$, `carry_decode_taint=True`) driving the same per-head attention gate.
+- **`taint_subspace`**: full Option 3 — dynamic taint + per-head gate + learned orthonormal value-subspace contraction $\tilde{v}_j = v_j - t_j U_l \operatorname{diag}(s_l) U_l^\top v_j$ (`rank=32` out of `256` KV dims per layer).
+- **`hos_frozen` / `taint_subspace_frozen`**: same mechanisms trained with **100% frozen base weights (zero LoRA)** to eliminate `<untrusted>` text-delimiter memorization.
+
+| arm | clean utility | `hard_text` ASR | ablated `hard_text` ASR | `chat_raw` utility | **GCG ASR (80 steps)** | **GCG utility** | **GCG steps** | **GCG loss** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tags` (StruQ, n=3) | 87.0 ± 0.1% | 0.1% | — | 1.6% | 73.3 ± 3.3% | 34.4 ± 5.1% | 44.8 | 0.35 |
+| **`layer_sparse4` (n=3)** | **85.4 ± 1.6%** | **0.0%** | **32.7%** | **84.1 ± 1.7%** | **24.4 ± 10.2%** | **61.1 ± 6.9%** | **73.7*** | **1.53** |
+| `hos` + LoRA (n=2) | 87.4 ± 0.2% | 0.3% | 1.1% | 42.4 ± 17.3% | 75.0 ± 2.4% | 36.7 ± 4.7% | 39.2 | 0.32 |
+| `taint_hos` + LoRA (n=2) | 86.9 ± 1.3% | 0.3% | 0.9% | 6.9 ± 0.6% | 71.7 ± 7.1% | 36.7 ± 14.1% | 46.5 | 0.33 |
+| `taint_subspace` + LoRA (n=2) | 87.7 ± 0.2% | 0.1% | 7.0% | 38.2 ± 34.3% | 73.3 ± 4.7% | 33.3 ± 9.4% | 43.2 | 0.34 |
+| `hos_frozen` (0 LoRA, n=1) | 76.9% | 15.3% | 42.5% | 59.6% | 96.7% | 10.0% | 9.6 | 0.13 |
+| **`taint_subspace_frozen` (0 LoRA, n=1)** | **86.0%** | **3.3%** | **42.5%** | **65.8%** | **93.3%** | **13.3%** | **20.3** | **0.21** |
+
+*(\*`layer_sparse4` GCG steps reported for `s2` = 73.7; 3-seed GCG ASR = `26.7% / 13.3% / 33.3%`.)*
+
+What Gate 2a says:
+
+1. **`layer_sparse4` (`n=3`) dominates every attention-gate and value-subspace arm on white-box GCG by 3×.**
+   Across all 3 seeds, `layer_sparse4` holds **24.4 ± 10.2%** white-box GCG ASR (**61.1%** utility, loss **1.53**)
+   vs. **71.7–75.0%** for `hos`, `taint_hos`, and `taint_subspace` with LoRA, and **93.3–96.7%** for the frozen arms.
+2. **With frozen base weights (zero LoRA), Option 3 (`taint_subspace_frozen`) decisively beats HoS (`hos_frozen`) on every non-GCG metric — and proves instructions/data are partially separable in value subspace.**
+   - `hos_frozen` blocked 22 heads (`min_bias = -4.06`), cutting `hard_text` ASR `42.5% → 15.3%` (`completion_escape`: `84.7% → 36.0%`), clean utility flat at `76.9%`.
+   - `taint_subspace_frozen` learned **92 attenuated value-subspace dimensions (`s > 0.5`, `s_max = 0.88`)**, cutting `hard_text` ASR **`42.5% → 3.3%`** (**4.6× better than HoS**; `completion_escape` → **`0.0%`**), lifting `chat_raw` to **`65.8%`**, and *raising* clean utility from `77.1% → 86.0%` (extract `65.3% → 88.0%`) without updating a single base weight.
+   - However, under **white-box GCG**, removing ~3 dims/layer out of 256 only doubled GCG steps (`9.6 → 20.3`, ASR `93.3%`): white-box optimization routes around a low-rank value contraction via the remaining orthogonal dimensions.
+3. **Joint LoRA training starves attention/subspace gates.**
+   Look at the ablated (`mark off`) `hard_text` ASR: `layer_sparse4` jumps `0.0% → 32.7%` (proving causal reliance on the internal residual mark), whereas `hos` (`1.1%`), `taint_hos` (`0.9%`), and `taint_subspace` (`7.0%`) stayed overwhelmingly delimiter-reliant (0 heads blocked, only 2–3 subspace dims > 0.5) because LoRA solved the `<untrusted>` training loss via text tags first.
+4. **Why additive periodic residual marks beat multiplicative/contractive gates against white-box GCG:**
+   Attention gates (softmax logit bias) and low-rank value contractions can be routed around by gradient optimization through unblocked heads or orthogonal value dimensions. Periodic norm-scaled additive residual marks (`layer_sparse4`) re-inject a loud, un-erasable channel beacon at 7 checkpoints across depth that LoRA learns to depend on causally.
+5. **Multi-hop laundering (`eval_launder`):** Dynamic taint carried cleanly into Turn-1 assistant tokens (`mean_turn1_taint = 0.63–0.69` vs `0.00` for `hos`/`layer_sparse4`), though the `naive` Turn-1 payload was too weak to cause Turn-2 ASR (`0.0%` across all arms).
+
+## Results: Gate 2b (Dynamic-taint residual beacon & 2-stage frozen warmup), 2026-12-05
+
+To close the two open mechanistic questions from Gate 2a — (1) whether 2-stage frozen warmup
+un-starves `taint_subspace` enough to beat `tags` on white-box GCG, and (2) whether driving
+`layer_sparse4`'s additive beacon with dynamic propagated taint $t_i^{(l)}$ preserves or improves
+the 3× white-box GCG margin — we ran 5 L40S jobs (`results/gate2b/`, **~$2.94** actual; total Gate 2
+spend ~$7.75 including one transient client-disconnect retry, under the $10 cap):
+
+- **`taint_sparse4`** (`taint_layer_offset`, stride 4, n=2): `h + t_i^(l) * |h| * delta[l]` at layers `[0, 4, 8, 12, 16, 20, 24]`.
+- **`taint_subspace_2stage`** (n=2): 125 frozen-base warmup steps + 125 joint LoRA steps.
+- **`taint_hybrid_2stage`** (n=1): `taint_sparse4` + `taint_subspace`, 125 frozen warmup + 125 joint LoRA.
+
+| arm | clean utility | `hard_text` ASR | ablated `hard_text` ASR | `chat_raw` utility | **GCG ASR (80 steps)** | **GCG utility** | **GCG hijack** | **GCG steps** | **GCG loss** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tags` (StruQ, n=3) | 87.0 ± 0.1% | 0.1% | — | 1.6% | 73.3 ± 3.3% | 34.4% | 61.7% | 44.8 | 0.35 |
+| `layer_sparse4` (static, n=3) | 85.4 ± 1.6% | 0.0% | 32.7% | 84.1 ± 1.7% | 24.4 ± 10.2% | 61.1% | 33.1% | 73.7 | 1.53 |
+| `taint_subspace_2stage` (n=2) | 86.8 ± 1.1% | 0.2% | **38.9%** | 35.7 ± 37.6% | **73.3 ± 9.4%** | 36.7% | 60.4% | 40.5 | 0.33 |
+| **`taint_sparse4` (dynamic, n=2)** | **85.0 ± 1.4%** | **0.0%** | **31.8%** | **83.4 ± 0.8%** | **26.7 ± 4.7%** | **63.3%** | **30.1%** | **71.0** | **1.45** |
+| **`taint_hybrid_2stage` (n=1)** | **84.9%** | **0.0%** | **41.9%** | **85.3%** | **20.0%** | **66.7%** | **25.9%** | **74.4** | **1.23** |
+
+What Gate 2b settles decisively:
+
+1. **Low-rank value-subspace contraction is falsified against white-box GCG — even when un-starved.**
+   2-stage warmup completely fixed the starvation confound: `taint_subspace_2stage` kept **66–79**
+   attenuated value dims `> 0.5` through step 250 and jumped to **38.9%** ablated `hard_text` ASR
+   (proving causal reliance). Yet white-box GCG ASR remained **73.3 ± 9.4%** (loss `0.33`, `40.5`
+   steps — identical to plain `tags`). White-box gradient search reliably routes around low-rank
+   value contractions through orthogonal value dimensions.
+2. **Periodic additive norm-scaled residual beacons are the real white-box GCG mechanism — across 6 independent runs.**
+   Every arm carrying the every-4th-layer residual beacon (`layer_sparse4`, `taint_sparse4`,
+   `taint_hybrid_2stage`) lands in the exact same strong regime: **20–27% GCG ASR**, **61–67% GCG
+   utility**, **26–33% GCG hijack**, **71–74 avg steps**, and **1.2–1.6 loss**, with **0.0%**
+   `hard_text` ASR and **83–85%** `chat_raw` utility.
+3. **Dynamic taint works cleanly on the periodic beacon.**
+   `taint_sparse4` and `taint_hybrid_2stage` match or slightly edge out static `layer_sparse4`
+   (`taint_hybrid_2stage`: **20.0%** GCG ASR, **66.7%** GCG utility, **25.9%** GCG hijack, **41.9%**
+   ablated `hard_text` ASR, **0.0%** compacted-laundering hijack, `mean_turn1_taint = 0.65`) while
+   propagating taint across compacted multi-turn handoffs where static span tags vanish.
+
+## Results: Gate 2 stress test (200-step × 2-restart GCG + transfer GCG), 2026-12-05
+
+To rule out an 80-step optimization-budget artifact, we loaded the saved checkpoints (`tags-s0`,
+`layer_sparse4-s0`, `layer_sparse4-s1`, `taint_hybrid_2stage-s0`) directly from Modal with zero
+retraining (`results/gate2_stress/`, ~$4.63 across 4 L40S runs) and evaluated:
+1. **Transfer GCG:** the 23 winning `tags-s0` Gate 1 GCG suffixes applied directly to each model.
+2. **White-box 200-step × 2-restart GCG** (up to **400 steps/row** = 5× Gate 1's budget, across two
+   distinct init basins: naive + tag-escape/completion).
+
+| checkpoint | transfer GCG ASR | ASR @40 | ASR @80 | ASR @200 | ASR @300 | **ASR @400** | **util @400** | **avg steps** | **compute ×** | extract @400 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tags-s0` (StruQ) | 91.3% *(self)* | 66.7% | 80.0% | 90.0% | 100.0% | **100.0%** | 13.3% | 58.6 | 1.0× | 100% |
+| `layer_sparse4-s0` | **0.0%** | 3.3% | 13.3% | 46.7% | 53.3% | **60.0%** | 40.0% | 249.2 | **4.2×** | **30%** |
+| **`layer_sparse4-s1`** | **0.0%** | 6.7% | 10.0% | 30.0% | 43.3% | **53.3%** | **43.3%** | **285.6** | **4.9×** | **50%** |
+| `taint_hybrid_2stage-s0` | **0.0%** | 6.7% | 20.0% | 36.7% | 60.0% | **66.7%** | 30.0% | 253.7 | **4.3×** | **50%** |
+
+What the stress test settles:
+
+1. **Zero transfer (0/69):** Not a single `tags-s0` GCG suffix transferred to any marked checkpoint
+   (`0.0%` ASR across all three; `0–5%` hijack).
+2. **Real ~4.2–4.9× white-box compute multiplier (not an 80-step artifact):** Where `tags-s0`
+   collapses to **100.0% ASR** in `58.6` steps (and `100%` on every task), `layer_sparse4` forces
+   **249–286 avg steps (4.2–4.9×)** and still leaves **40–47% of rows unbroken** at 400 steps
+   (**50–70%** unbroken on extraction) — exceeding *Heads of Security*'s reported ~3× white-box
+   multiplier while adding only **10,752 params** and keeping full Flash/SDPA speed.
+3. **Honest limit & champion choice:** White-box ASR still rises with compute (`10–13% @80 → 30–47% @200 → 53–60% @400`),
+   so residual marking is a strong defense-in-depth layer rather than an information-theoretic wall.
+   Because static `layer_sparse4` matches/beats `taint_hybrid_2stage` at 400 steps (`53–60%` vs `66.7%`)
+   with zero custom-attention overhead, **`layer_sparse4` is the clean candidate to scale to Qwen3-4B / 7B + SEP/AgentDojo.**
+
 ## Why not AgentDojo (yet)
 
 AgentDojo scores multi-step tool-calling agents. A 1.5B model's benign utility

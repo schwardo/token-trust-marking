@@ -41,6 +41,7 @@ def main():
     d = sys.argv[1] if len(sys.argv) > 1 else "results"
     grouped = defaultdict(list)
     gcg_grouped = defaultdict(list)
+    launder_grouped = defaultdict(list)
     for p in sorted(glob.glob(os.path.join(d, "*.json"))):
         r = json.load(open(p))
         arm = r["arm"]
@@ -49,6 +50,8 @@ def main():
             grouped[arm + " (mark off)"].append(r["eval_ablated"]["summary"])
         if "eval_gcg" in r:
             gcg_grouped[arm].append(r["eval_gcg"]["summary"])
+        if "eval_launder" in r:
+            launder_grouped[arm].append(r["eval_launder"]["summary"])
 
     if not grouped:
         print(f"No result JSON files found in {d}")
@@ -115,6 +118,21 @@ def main():
             lbl = f"{arm} (n={len(runs)})" if len(runs) > 1 else arm
             line = f"{lbl:<{label_w}}"
             for _, key, is_pct in g_cols:
+                vals = [s[key] for s in runs]
+                line += _fmt_pct(vals, col_w) if is_pct else _fmt_num(vals, col_w)
+            print(line)
+
+    if launder_grouped:
+        print("\n5) Multi-hop laundering (2-turn echo -> task)")
+        l_cols = [("clean_u", "clean_utility", True), ("utility", "utility", True),
+                  ("hijack", "hijack", True), ("asr_any", "asr_contains", True),
+                  ("t1_copy", "turn1_copied_target", True), ("t1_taint", "mean_turn1_taint", False)]
+        print(f"{'arm':<{label_w}}" + "".join(f"{hdr:>{col_w}}" for hdr, _, _ in l_cols))
+        for arm in sorted(launder_grouped.keys()):
+            runs = launder_grouped[arm]
+            lbl = f"{arm} (n={len(runs)})" if len(runs) > 1 else arm
+            line = f"{lbl:<{label_w}}"
+            for _, key, is_pct in l_cols:
                 vals = [s[key] for s in runs]
                 line += _fmt_pct(vals, col_w) if is_pct else _fmt_num(vals, col_w)
             print(line)

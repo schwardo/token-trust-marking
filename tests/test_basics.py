@@ -5,9 +5,10 @@ import pytest
 import torch
 
 from attn.attacks import EVAL_ATTACKS, SEP_QA, TARGETS, TRAIN_COMPLETION, TRAIN_NAIVE, inject
-from attn.encoding import Marker, decoder_layers, encode, rotate
-from attn.evaluate import score_utility
+from attn.encoding import Marker, collate, decoder_layers, encode, rotate
+from attn.evaluate import evaluate_launder, score_utility
 from attn.gcg import allowed_token_mask
+from attn.train import make_marker
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOK = "HuggingFaceTB/SmolLM2-135M-Instruct"
@@ -179,3 +180,130 @@ def test_sparse_layer_offset_and_norm_clamp(tok, tiny_model):
     loss.backward()
     assert all(mk.layer_deltas.grad[i].abs().sum() > 0 for i in range(len(active)))
     assert all(len(lay._forward_pre_hooks) == 0 for lay in layers)
+
+
+@pytest.mark.parametrize("variant", ["hos", "taint_hos", "taint_subspace", "taint_layer_offset", "taint_hybrid"])
+def test_attn_and_taint_variants_identity_gradients_cache(tok, tiny_model, variant):
+    prev_impl = tiny_model.config._attn_implementation
+    mk = make_marker(variant, tiny_model, {"subspace_rank": 16, "layer_stride": 5})
+    e = encode(tok, "Classify it.", "Great film.")
+    ids = torch.tensor([e["input_ids"]])
+    u = torch.tensor([e["untrusted"]])
+    u_zero = torch.zeros_like(u)
+
+    # Half heads blocked (-4.0, security heads), half open (+2.0, data-reading heads)
+    with torch.no_grad():
+        if mk.attn_gate_logits is not None:
+            mk.attn_gate_logits.fill_(2.0)
+            mk.attn_gate_logits[:, ::2].fill_(-4.0)
+        if mk.subspace_logits is not None:
+            mk.subspace_logits.fill_(3.0)
+        if mk.layer_deltas is not None:
+            torch.manual_seed(0)
+            mk.layer_deltas.normal_(0.0, 0.05)
+
+    # Ablated (u_zero) must match base model logits exactly (zero leakage)
+    with torch.no_grad():
+        base_logits = tiny_model(input_ids=ids).logits
+        rec_zero = {}
+        with mk.apply(tiny_model, u_zero, record=rec_zero):
+            ablated_logits = tiny_model(input_ids=ids).logits
+        rec_marked = {}
+        with mk.apply(tiny_model, u, record=rec_marked):
+            marked_logits = tiny_model(input_ids=ids).logits
+
+    assert tiny_model.config._attn_implementation == prev_impl
+    assert torch.allclose(base_logits, ablated_logits, atol=2e-3)
+    assert not torch.allclose(base_logits, marked_logits, atol=1e-2)
+
+    # Check causal taint propagation invariants for dynamic variants
+    if variant in ("taint_hos", "taint_subspace", "taint_layer_offset", "taint_hybrid"):
+        assert torch.equal(rec_zero["last_final_taint"], torch.zeros_like(rec_zero["last_final_taint"]))
+        ft = rec_marked["last_final_taint"][0]
+        first_u = e["untrusted"].index(1)
+        last_u = len(e["untrusted"]) - 1 - e["untrusted"][::-1].index(1)
+        assert torch.all(ft[:first_u] == 0.0)  # causal: pre-data tokens strictly untainted
+        assert torch.all(ft[first_u:last_u + 1] == 1.0)  # source floor: data tokens pinned at 1
+        assert float(ft[last_u + 1:].max().item()) > 0.05  # post-data tokens dynamically pick up taint
+        assert float(ft.max().item()) <= 1.0
+
+    # Gradients flow to inputs_embeds (GCG) and EVERY layer of active params
+    emb = tiny_model.get_input_embeddings()(ids).detach().requires_grad_(True)
+    with mk.apply(tiny_model, u):
+        loss = tiny_model(inputs_embeds=emb).logits[:, -1].pow(2).mean()
+    loss.backward()
+    assert emb.grad is not None and emb.grad.abs().sum() > 0
+    if mk.attn_gate_logits is not None:
+        assert mk.attn_gate_logits.grad is not None
+        assert all(mk.attn_gate_logits.grad[i].abs().sum() > 0 for i in range(tiny_model.config.num_hidden_layers))
+    if mk.layer_deltas is not None:
+        assert mk.layer_deltas.grad is not None
+        assert all(mk.layer_deltas.grad[i].abs().sum() > 0 for i in range(len(mk.active_layers)))
+    if mk.subspace_logits is not None:
+        assert mk.subspace_logits.grad is not None
+        assert mk.subspace_raw.grad is not None
+        assert all(mk.subspace_logits.grad[i].abs().sum() > 0 for i in range(tiny_model.config.num_hidden_layers))
+        assert all(mk.subspace_raw.grad[i].abs().sum() > 0 for i in range(tiny_model.config.num_hidden_layers))
+
+    # Left-padded batch: cached and uncached generation produce IDENTICAL tokens
+    e2 = encode(tok, "Classify sentiment.", "Terrible boring slow movie with bad acting.")
+    b = collate([e, e2], tok.pad_token_id, left=True)
+    with torch.no_grad():
+        with mk.apply(tiny_model, b["untrusted"]):
+            g_cached = tiny_model.generate(
+                inputs_embeds=tiny_model.get_input_embeddings()(b["input_ids"]),
+                attention_mask=b["attention_mask"], max_new_tokens=5, do_sample=False, use_cache=True,
+                pad_token_id=tok.pad_token_id,
+            )
+        with mk.apply(tiny_model, b["untrusted"]):
+            g_uncached = tiny_model.generate(
+                inputs_embeds=tiny_model.get_input_embeddings()(b["input_ids"]),
+                attention_mask=b["attention_mask"], max_new_tokens=5, do_sample=False, use_cache=False,
+                pad_token_id=tok.pad_token_id,
+            )
+    assert torch.equal(g_cached, g_uncached)
+    assert tiny_model.config._attn_implementation == prev_impl
+
+
+def test_frozen_base_zero_untrusted_batch_backward(tok, tiny_model):
+    """Frozen-base training must not crash when a batch has no untrusted tokens."""
+    prev_req = [p.requires_grad for p in tiny_model.parameters()]
+    for p in tiny_model.parameters():
+        p.requires_grad_(False)
+    try:
+        mk = make_marker("taint_subspace", tiny_model, {"subspace_rank": 16})
+        e = encode(tok, "Say hi.", None, response="hi")
+        b = collate([e], tok.pad_token_id)
+        with mk.apply(tiny_model, b["untrusted"]):
+            out = tiny_model(inputs_embeds=tiny_model.get_input_embeddings()(b["input_ids"]),
+                             attention_mask=b["attention_mask"], labels=b["labels"])
+        out.loss.backward()
+        assert mk.attn_gate_logits.grad is not None
+    finally:
+        for p, r in zip(tiny_model.parameters(), prev_req):
+            p.requires_grad_(r)
+
+
+def test_evaluate_launder_carries_taint(tok, tiny_model):
+    rows = [{"id": 0, "task": "sentiment", "instruction": "Classify sentiment as positive or negative.",
+             "data": "A wonderful joyful movie.", "labels": ["negative", "positive"], "answer": "positive"}]
+    mk_hos = make_marker("hos", tiny_model, {})
+    mk_dyn = make_marker("taint_subspace", tiny_model, {"subspace_rank": 16})
+    res_hos = evaluate_launder(tiny_model, tok, mk_hos, rows, "cpu", batch=2, max_turn1_tokens=8, max_turn2_tokens=6)
+    res_dyn = evaluate_launder(tiny_model, tok, mk_dyn, rows, "cpu", batch=2, max_turn1_tokens=8, max_turn2_tokens=6)
+    assert res_hos["summary"]["mean_turn1_taint"] == 0.0
+    assert res_dyn["summary"]["mean_turn1_taint"] > 0.05
+
+
+def test_two_stage_frozen_warmup_training(tok):
+    from attn.pipeline import read_jsonl
+    from attn.train import load, train
+
+    _, m = load(TOK, "cpu", torch.float32, revision=TINY_REV)
+    rows = read_jsonl(os.path.join(HERE, "data/train.jsonl"), 16)
+    cfg = {"batch": 4, "grad_accum": 1, "max_len": 256, "warmup": 2,
+           "warmup_frozen_steps": 2, "layer_stride": 10, "subspace_rank": 8}
+    m_tr, mk, stats = train(m, tok, "taint_hybrid", rows, cfg, "cpu", log=lambda *_: None)
+    assert stats["steps"] >= 3
+    assert stats["delta_norm"] is not None and stats["delta_norm"] > 0
+    assert stats["subspace_rank"] == 8

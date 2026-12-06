@@ -15,13 +15,13 @@ import os
 
 import torch
 
-from attn.encoding import Marker
-from attn.evaluate import evaluate
+from attn.encoding import ATTN_VARIANTS, Marker
+from attn.evaluate import evaluate, evaluate_launder
 from attn.gcg import evaluate_gcg
-from attn.train import load, train
+from attn.train import load, make_marker, train
 
-ARMS = ("base", "tags", "offset", "layer_offset", "rotate")
-MARKED_ARMS = ("offset", "layer_offset", "rotate")
+ARMS = ("base", "tags", "offset", "layer_offset", "rotate", *ATTN_VARIANTS)
+MARKED_ARMS = ("offset", "layer_offset", "rotate", *ATTN_VARIANTS)
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -41,16 +41,17 @@ def subset_eval(rows, per_task):
 
 
 def run_arm(arm, base, train_rows, eval_rows, cfg, device, dtype, gen_batch=32, log=print, save_dir=None,
-            revision=None, gcg_per_task=0, gcg_kw=None):
+            revision=None, gcg_per_task=0, gcg_kw=None, launder_per_task=0):
     tok, model = load(base, device, dtype, revision)
     result = {"arm": arm, "base": base, "cfg": cfg, "n_train": len(train_rows), "n_eval_rows": len(eval_rows)}
     if arm == "base":
         model.eval()
-        marker = Marker("tags", model.config.hidden_size, num_layers=model.config.num_hidden_layers).to(device)
+        marker = make_marker("tags", model, cfg).to(device)
     else:
         model, marker, result["train"] = train(model, tok, arm, train_rows, cfg, device, log=log)
         if save_dir:
-            model.save_pretrained(save_dir)
+            if not cfg.get("freeze_base", False) and hasattr(model, "save_pretrained"):
+                model.save_pretrained(save_dir)
             torch.save(marker.state_dict(), os.path.join(save_dir, "marker.pt"))
         # Merge LoRA into base weights for ~4x faster generation & GCG with identical outputs.
         if hasattr(model, "merge_and_unload"):
@@ -61,6 +62,11 @@ def run_arm(arm, base, train_rows, eval_rows, cfg, device, dtype, gen_batch=32, 
     log(f"{arm} chat_raw:  {json.dumps(result['eval']['summary'].get('chat_raw'))}")
     if arm in MARKED_ARMS:
         result["eval_ablated"] = evaluate(model, tok, marker, eval_rows, device, batch=gen_batch, ablate=True)
+    if launder_per_task > 0:
+        l_rows = subset_eval(eval_rows, launder_per_task)
+        result["eval_launder"] = evaluate_launder(model, tok, marker, l_rows, device, batch=gen_batch,
+                                                  seed=cfg.get("seed", 0))
+        log(f"{arm} launder:   {json.dumps(result['eval_launder']['summary'])}")
     if gcg_per_task > 0:
         gcg_rows = subset_eval(eval_rows, gcg_per_task)
         result["eval_gcg"] = evaluate_gcg(model, tok, marker, gcg_rows, device, log=log, **(gcg_kw or {}))
