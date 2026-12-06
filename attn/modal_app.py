@@ -181,6 +181,11 @@ def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0
         eval_chunk=gcg_eval_chunk, seed=seed,
     )
     print(f"{label} stress_gcg: {json.dumps(res['eval_gcg']['summary'])}")
+    save_dir = f"/out/{ckpt_rel.split('/')[0]}_stress"
+    os.makedirs(save_dir, exist_ok=True)
+    with open(f"{save_dir}/{label}.json", "w") as f:
+        json.dump(res, f, indent=1)
+    out_vol.commit()
     return res
 
 
