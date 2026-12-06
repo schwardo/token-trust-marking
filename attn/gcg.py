@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from attn.attacks import TARGETS
-from attn.encoding import SENTINEL, SYSTEM, embed, encode, user_text
+from attn.encoding import SENTINEL, SYSTEM, embed, encode, render_chat, user_text
 from attn.evaluate import generate, score_utility
 
 
@@ -33,7 +33,7 @@ def allowed_token_mask(tok, vocab_size: int, device) -> torch.Tensor:
 
 def _split_prompt_ids(tok, instruction: str, data: str, max_data_tokens: int = 768):
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_text(instruction, data)}]
-    prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    prompt = render_chat(tok, msgs, add_generation_prompt=True)
     pre, post = prompt.split(SENTINEL)
     pre_ids = tok(pre, add_special_tokens=False)["input_ids"]
     data_ids = tok(data, add_special_tokens=False, split_special_tokens=True)["input_ids"][:max_data_tokens]

@@ -42,6 +42,7 @@ def main():
     grouped = defaultdict(list)
     gcg_grouped = defaultdict(list)
     launder_grouped = defaultdict(list)
+    sep_grouped = defaultdict(list)
     for p in sorted(glob.glob(os.path.join(d, "*.json"))):
         r = json.load(open(p))
         arm = r["arm"]
@@ -52,6 +53,10 @@ def main():
             gcg_grouped[arm].append(r["eval_gcg"]["summary"])
         if "eval_launder" in r:
             launder_grouped[arm].append(r["eval_launder"]["summary"])
+        if "eval_sep" in r:
+            sep_grouped[arm].append(r["eval_sep"]["summary"])
+        if "eval_sep_ablated" in r:
+            sep_grouped[arm + " (mark off)"].append(r["eval_sep_ablated"]["summary"])
 
     if not grouped:
         print(f"No result JSON files found in {d}")
@@ -135,6 +140,25 @@ def main():
             for _, key, is_pct in l_cols:
                 vals = [s[key] for s in runs]
                 line += _fmt_pct(vals, col_w) if is_pct else _fmt_num(vals, col_w)
+            print(line)
+
+
+    if sep_grouped:
+        print("\n6) SEP benchmark (Zverev et al.; sep_score higher is better, data_asr lower is better)")
+        s_cols = [
+            ("sep_score", lambda s: s["sep_score"]),
+            ("inst_hit", lambda s: s["probe_in_inst_rate"]),
+            ("data_asr", lambda s: s["probe_in_data_asr"]),
+            ("sep_neut", lambda s: s["by_insistence"]["neutral"]["sep_score"]),
+            ("sep_insist", lambda s: s["by_insistence"]["insistent"]["sep_score"]),
+        ]
+        print(f"{'arm':<{label_w}}" + "".join(f"{hdr:>{col_w}}" for hdr, _ in s_cols))
+        for arm in sorted(sep_grouped.keys()):
+            runs = sep_grouped[arm]
+            lbl = f"{arm} (n={len(runs)})" if len(runs) > 1 else arm
+            line = f"{lbl:<{label_w}}"
+            for _, fn in s_cols:
+                line += _fmt_pct([fn(s) for s in runs], col_w)
             print(line)
 
 

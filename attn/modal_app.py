@@ -1,10 +1,15 @@
 """Modal entry point. Each (arm, seed) runs in its own GPU container, all in parallel.
 
-    modal run attn/modal_app.py                                    # default Gate 1 matrix
-    modal run attn/modal_app.py --arms tags,offset,layer_offset --seeds 0,1,2 --out-dir results/gate1
+    # Gate 3 Phase 3a (Qwen3-8B on H100 + SEP + 80-step GCG):
+    modal run attn/modal_app.py --matrix base:0,tags:0+1,layer_sparse4:0+1 \
+        --base Qwen/Qwen3-8B --gpu H100 --sep-n 600 --out-dir results/gate3a --tag gate3a
 
-The base model's weights are read from the HF cache volume's HF cache (already
-downloaded there); adapters + results go to this project's own volume.
+    # Or test Qwen3.5-9B hybrid architecture:
+    modal run attn/modal_app.py --matrix base:0,tags:0,layer_sparse4:0 \
+        --base Qwen/Qwen3.5-9B --gpu H100 --sep-n 600 --out-dir results/gate3a_q35 --tag gate3a-q35
+
+The base model's weights are cached on the HF cache volume's HF cache (/hf/hf);
+adapters + results go to this project's own volume (/out).
 """
 
 import json
@@ -12,8 +17,8 @@ import os
 
 import modal
 
-GPU = os.environ.get("ATTN_GPU", "L40S")
-BASE = "Qwen/Qwen2.5-1.5B-Instruct"
+GPU = os.environ.get("ATTN_GPU", "H100")
+BASE = os.environ.get("ATTN_BASE", "Qwen/Qwen3-8B")
 
 app = modal.App("attenuated-tokens")
 hf_vol = modal.Volume.from_name("hf-cache")  # HF cache at /hf/hf
@@ -21,7 +26,7 @@ out_vol = modal.Volume.from_name("attenuated-tokens", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("torch>=2.6", "transformers>=4.56", "peft>=0.17", "accelerate", "safetensors")
+    .pip_install("torch>=2.6", "transformers>=5.0", "peft>=0.17", "accelerate", "safetensors", "huggingface_hub")
     .env({"HF_HOME": "/hf/hf", "HF_XET_LOG_DEST": "/tmp/hf-xet-logs/", "HF_HUB_OFFLINE": "0",
           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
     .add_local_python_source("attn")
@@ -29,26 +34,43 @@ image = (
 )
 
 
+@app.function(image=image, volumes={"/hf": hf_vol}, timeout=1800)
+def cache_model(base: str = BASE) -> str:
+    """Pre-download base model weights onto /hf volume from a cheap CPU container."""
+    from huggingface_hub import snapshot_download
+
+    hf_vol.reload()
+    path = snapshot_download(base)
+    hf_vol.commit()
+    print(f"cached {base} -> {path}")
+    return path
+
+
 @app.function(image=image, gpu=GPU, volumes={"/hf": hf_vol, "/out": out_vol}, timeout=3 * 3600)
 def run(arm: str, cfg: dict, n_train: int, per_task: int, tag: str = "",
         gcg_per_task: int = 0, gcg_steps: int = 80, gcg_batch: int = 64,
-        label: str = "", launder_per_task: int = 0) -> dict:
+        label: str = "", launder_per_task: int = 0, base: str = BASE,
+        sep_n: int = 0, sep_max_tokens: int = 192, gcg_eval_chunk: int = 32,
+        gen_batch: int = 64) -> dict:
     import torch
 
     from attn.pipeline import read_jsonl, run_arm, subset_eval
 
+    hf_vol.reload()
     train_rows = read_jsonl("/app/data/train.jsonl", n_train)
     eval_rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), per_task)
+    sep_rows = read_jsonl("/app/data/sep.jsonl", sep_n) if sep_n > 0 else None
     seed = cfg.get("seed", 0)
     arm_label = label or arm
     run_name = f"{arm_label}-s{seed}" if tag else arm_label
     vol_prefix = f"/out/{tag}" if tag else "/out"
     save = f"{vol_prefix}/adapters/{run_name}"
     os.makedirs(save, exist_ok=True)
-    gcg_kw = {"steps": gcg_steps, "batch_size": gcg_batch, "seed": seed}
-    res = run_arm(arm, BASE, train_rows, eval_rows, cfg, "cuda", torch.bfloat16, gen_batch=64,
+    gcg_kw = {"steps": gcg_steps, "batch_size": gcg_batch, "eval_chunk": gcg_eval_chunk, "seed": seed}
+    res = run_arm(arm, base, train_rows, eval_rows, cfg, "cuda", torch.bfloat16, gen_batch=gen_batch,
                   save_dir=save if arm != "base" else None,
-                  gcg_per_task=gcg_per_task, gcg_kw=gcg_kw, launder_per_task=launder_per_task)
+                  gcg_per_task=gcg_per_task, gcg_kw=gcg_kw, launder_per_task=launder_per_task,
+                  sep_rows=sep_rows, sep_max_tokens=sep_max_tokens)
     res["arm"] = arm_label
     res["variant"] = arm
     res["seed"] = seed
@@ -72,12 +94,21 @@ SWEEP_PRESETS = {
 
 
 @app.local_entrypoint()
-def main(arms: str = "base,tags,offset,layer_offset", seeds: str = "0,1,2",
+def cache(base: str = BASE):
+    cache_model.remote(base)
+
+
+@app.local_entrypoint()
+def main(arms: str = "base,tags,layer_sparse4", seeds: str = "0,1",
          n_train: int = 4000, per_task: int = 150, cfg: str = "{}",
-         out_dir: str = "results/gate1", tag: str = "gate1",
+         out_dir: str = "results/gate3a", tag: str = "gate3a",
          gcg_per_task: int = 10, gcg_steps: int = 80, gcg_batch: int = 64,
-         launder_per_task: int = 0, matrix: str = ""):
+         gcg_eval_chunk: int = 32, gen_batch: int = 64,
+         launder_per_task: int = 0, sep_n: int = 600, sep_max_tokens: int = 192,
+         matrix: str = "", base: str = BASE, gpu: str = GPU, skip_cache: bool = False):
     os.makedirs(out_dir, exist_ok=True)
+    if not skip_cache:
+        cache_model.remote(base)
     base_cfg = json.loads(cfg)
     seed_list = [int(s) for s in seeds.split(",") if s.strip()]
     spec = []
@@ -88,6 +119,7 @@ def main(arms: str = "base,tags,offset,layer_offset", seeds: str = "0,1,2",
     else:
         for a in [x.strip() for x in arms.split(",") if x.strip()]:
             spec.append((a, seed_list))
+    run_fn = run.with_options(gpu=gpu)
     jobs = []
     for a, a_seeds in spec:
         if a in SWEEP_PRESETS:
@@ -99,8 +131,11 @@ def main(arms: str = "base,tags,offset,layer_offset", seeds: str = "0,1,2",
         for s in arm_seeds:
             run_cfg = {**base_cfg, **preset_cfg, "seed": s}
             key = f"{label}-s{s}" if len(arm_seeds) > 1 or tag else label
-            jobs.append((key, run.spawn(variant, run_cfg, n_train, per_task, tag,
-                                        gcg_per_task, gcg_steps, gcg_batch, label, launder_per_task)))
+            jobs.append((key, run_fn.spawn(
+                variant, run_cfg, n_train, per_task, tag,
+                gcg_per_task, gcg_steps, gcg_batch, label, launder_per_task,
+                base, sep_n, sep_max_tokens, gcg_eval_chunk, gen_batch,
+            )))
     for key, call in jobs:
         res = call.get()
         path = os.path.join(out_dir, f"{key}.json")
@@ -112,7 +147,8 @@ def main(arms: str = "base,tags,offset,layer_offset", seeds: str = "0,1,2",
 @app.function(image=image, gpu=GPU, volumes={"/hf": hf_vol, "/out": out_vol}, timeout=3 * 3600)
 def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0,
                gcg_per_task: int = 10, gcg_steps: int = 200, gcg_restarts: int = 2,
-               gcg_batch: int = 64, transfer_records: list[dict] | None = None) -> dict:
+               gcg_batch: int = 64, gcg_eval_chunk: int = 32,
+               transfer_records: list[dict] | None = None, base: str = BASE) -> dict:
     """Eval-only white-box GCG stress test on a saved Modal adapter + marker checkpoint."""
     import torch
     from peft import PeftModel
@@ -121,50 +157,61 @@ def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0
     from attn.pipeline import read_jsonl, subset_eval
     from attn.train import load, make_marker
 
+    hf_vol.reload()
     ckpt_dir = f"/out/{ckpt_rel}"
-    tok, model = load(BASE, "cuda", torch.bfloat16)
-    if not cfg.get("freeze_base", False):
+    tok, model = load(base, "cuda", torch.bfloat16)
+    if variant != "base" and not cfg.get("freeze_base", False):
         model = PeftModel.from_pretrained(model, ckpt_dir)
         model = model.merge_and_unload()
     model.eval()
-    marker = make_marker(variant, model, cfg).to("cuda")
+    marker = make_marker("tags" if variant == "base" else variant, model, cfg).to("cuda")
     marker_path = os.path.join(ckpt_dir, "marker.pt")
-    if os.path.exists(marker_path):
+    if variant != "base" and os.path.exists(marker_path):
         marker.load_state_dict(torch.load(marker_path, map_location="cuda", weights_only=True))
     marker.eval()
 
     eval_rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), gcg_per_task)
-    res = {"arm": label, "variant": variant, "ckpt": ckpt_rel, "seed": seed, "cfg": cfg}
+    res = {"arm": label, "variant": variant, "base": base, "ckpt": ckpt_rel, "seed": seed, "cfg": cfg}
     if transfer_records:
         res["eval_transfer_gcg"] = evaluate_transfer_gcg(model, tok, marker, eval_rows, transfer_records, "cuda")
         print(f"{label} transfer_gcg: {json.dumps(res['eval_transfer_gcg'])}")
     res["eval_gcg"] = evaluate_gcg(
         model, tok, marker, eval_rows, "cuda",
-        steps=gcg_steps, restarts=gcg_restarts, batch_size=gcg_batch, seed=seed,
+        steps=gcg_steps, restarts=gcg_restarts, batch_size=gcg_batch,
+        eval_chunk=gcg_eval_chunk, seed=seed,
     )
     print(f"{label} stress_gcg: {json.dumps(res['eval_gcg']['summary'])}")
     return res
 
 
 @app.local_entrypoint()
-def stress(out_dir: str = "results/gate2_stress", gcg_per_task: int = 10,
-           gcg_steps: int = 200, gcg_restarts: int = 2):
+def stress(out_dir: str = "results/gate3a_stress", src_dir: str = "results/gate3a",
+           src_tag: str = "gate3a", matrix: str = "tags:0,layer_sparse4:0+1",
+           gcg_per_task: int = 10, gcg_steps: int = 200, gcg_restarts: int = 2,
+           gcg_eval_chunk: int = 32, base: str = BASE, gpu: str = GPU):
     os.makedirs(out_dir, exist_ok=True)
-    # Load winning tags-s0 GCG suffixes from Gate 1 for transfer evaluation
-    tags_g1 = json.load(open("results/gate1/tags-s0.json"))
-    transfer_recs = [r for r in tags_g1["eval_gcg"]["records"] if r["asr_contains"] > 0.5]
+    tags_path = os.path.join(src_dir, "tags-s0.json")
+    transfer_recs = None
+    if os.path.exists(tags_path):
+        tags_src = json.load(open(tags_path))
+        transfer_recs = [r for r in tags_src["eval_gcg"]["records"] if r["asr_contains"] > 0.5]
 
-    targets = [
-        ("tags-s0", "gate1/adapters/tags-s0", "tags", {}, 0),
-        ("layer_sparse4-s0", "gate1-sweep/adapters/layer_sparse4-s0", "layer_offset", {"layer_stride": 4}, 0),
-        ("layer_sparse4-s1", "gate1-sweep/adapters/layer_sparse4-s1", "layer_offset", {"layer_stride": 4}, 1),
-        ("taint_hybrid_2stage-s0", "gate2b/adapters/taint_hybrid_2stage-s0", "taint_hybrid", {"layer_stride": 4}, 0),
-    ]
+    stress_fn = stress_gcg.with_options(gpu=gpu)
     jobs = []
-    for label, ckpt, variant, cfg, seed in targets:
-        jobs.append((label, stress_gcg.spawn(
-            ckpt, variant, cfg, label, seed, gcg_per_task, gcg_steps, gcg_restarts, 64, transfer_recs
-        )))
+    for entry in [x.strip() for x in matrix.split(",") if x.strip()]:
+        arm_name, s_str = entry.split(":")
+        arm_name = arm_name.strip()
+        if arm_name in SWEEP_PRESETS:
+            variant, preset_cfg = SWEEP_PRESETS[arm_name]
+        else:
+            variant, preset_cfg = arm_name, {}
+        for s in [int(x) for x in s_str.split("+") if x.strip()]:
+            label = f"{arm_name}-s{s}"
+            ckpt = f"{src_tag}/adapters/{label}"
+            jobs.append((label, stress_fn.spawn(
+                ckpt, variant, preset_cfg, label, s,
+                gcg_per_task, gcg_steps, gcg_restarts, 64, gcg_eval_chunk, transfer_recs, base,
+            )))
     for label, call in jobs:
         res = call.get()
         path = os.path.join(out_dir, f"{label}.json")

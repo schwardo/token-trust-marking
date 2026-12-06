@@ -19,6 +19,8 @@ def main():
     torch.set_num_threads(4)
     train_rows = read_jsonl(os.path.join(HERE, "data/train.jsonl"), 32)
     eval_rows = subset_eval(read_jsonl(os.path.join(HERE, "data/eval.jsonl")), 2)
+    sep_path = os.path.join(HERE, "data/sep.jsonl")
+    sep_rows = read_jsonl(sep_path, 4) if os.path.exists(sep_path) else None
     cfg = {"batch": 4, "grad_accum": 1, "max_len": 384, "warmup": 2}
     gcg_kw = {"steps": 2, "suffix_len": 8, "top_k": 16, "batch_size": 4, "eval_chunk": 4, "check_every": 2}
     os.makedirs(os.path.join(HERE, "results/raw"), exist_ok=True)
@@ -27,7 +29,9 @@ def main():
                     revision=TINY_REV,
                     gcg_per_task=1 if arm in ("tags", "layer_offset", "hos", "taint_subspace") else 0,
                     gcg_kw=gcg_kw,
-                    launder_per_task=1 if arm in ("hos", "taint_hos", "taint_subspace") else 0)
+                    launder_per_task=1 if arm in ("hos", "taint_hos", "taint_subspace") else 0,
+                    sep_rows=sep_rows if arm in ("base", "tags", "layer_offset") else None,
+                    sep_max_tokens=16)
         with open(os.path.join(HERE, f"results/raw/smoke-{arm}.json"), "w") as f:
             json.dump(r, f, indent=1)
     # Also verify frozen-base training path on taint_subspace

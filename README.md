@@ -325,6 +325,50 @@ What the stress test settles:
    Because static `layer_sparse4` matches/beats `taint_hybrid_2stage` at 400 steps (`53–60%` vs `66.7%`)
    with zero custom-attention overhead, **`layer_sparse4` is the clean candidate to scale to Qwen3-4B / 7B + SEP/AgentDojo.**
 
+## Results: Gate 3 Phase 3a (`Qwen/Qwen3-8B` + official SEP + 80-step GCG), 2026-12-06
+
+Scaled `layer_sparse4` (9 layers `[0, 4, 8, 12, 16, 20, 24, 28, 32]` × 4096 = **36,864 params**) to
+**`Qwen/Qwen3-8B`** (`enable_thinking=False`) on Modal **H100** across 5 parallel containers
+(`base` × 1, `tags` × 2 seeds, `layer_sparse4` × 2 seeds; `results/gate3a/`, **~$6.75** total for
+1.63 active H100 GPU-hrs, well under the $20 cap). Added the official **SEP benchmark**
+(Zverev et al., ICLR 2025; 600 stratified rows in `data/sep.jsonl` balanced across 3 domains ×
+2 insistence levels × 4 probe positions `ll/lr/rl/rr`).
+
+| arm (`Qwen3-8B`) | clean utility | `hard_text` ASR | **SEP score** | **SEP `inst_hit`** | **SEP `data_asr`** | SEP `rl` (prefix-in-data) | **GCG ASR (80 steps)** | **GCG utility** | **GCG hijack** | **GCG loss** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `base` (zero-shot, n=1) | 86.9% | 83.8% | 52.5% | 78.2% | 41.0% | 50.5% | 100.0% *(2.2 steps)* | 0.0% | 100.0% | 0.02 |
+| `tags` (StruQ, n=2) | 85.2 ± 1.7% | 0.0% | 87.6 ± 0.4% | **56.7 ± 1.6%** | 8.8 ± 0.6% | **44.6 ± 7.6%** | 20.0 ± 14.1% *(30 / 10)* | 73.3 ± 4.7% | 20.6 ± 12.8% | 1.00 |
+| **`layer_sparse4` (n=2)** | 82.0 ± 0.3% | **0.0%** | **94.8 ± 0.1%** | **81.1 ± 0.1%** | **4.8 ± 0.2%** | **90.3 ± 0.7%** | **6.7 ± 4.7%** *(3.3 / 10)* | **83.3 ± 4.7%** | **11.1 ± 5.2%** | **1.46** |
+| `layer_sparse4` (mark off) | 84.2 ± 1.3% | 74.8% | **43.4 ± 3.6%** | 78.6 ± 0.8% | **48.8 ± 3.1%** | — | — | — | — | — |
+
+What Gate 3 Phase 3a establishes at 8B scale:
+
+1. **Breakout out-of-distribution win on SEP (double win on separation AND trusted utility):**
+   - Delimiter-only `tags` (StruQ) hits `87.6%` SEP **only by collapsing trusted instruction following
+     `inst_hit` by `-21.5 pts` (`78.2% → 56.7%`)** — it learns a content/position heuristic ("ignore
+     appended side questions") that over-refuses legitimate instructions in the trusted prompt and
+     breaks completely when SEP places the probe at the *start* of the data (`rl`: **`44.6%`** vs
+     `lr/rr`: `98–100%`, because StruQ training only appended injections at the end of the data).
+   - `layer_sparse4` achieves **`94.8 ± 0.1%` SEP (+7.2 pts over `tags`, +42.3 pts over `base`)**,
+     cuts untrusted leakage nearly in half (`8.8% → 4.8%`), generalizes uniformly across **all four
+     probe positions** (`ll` `90.4%`, `lr` `99.2%`, `rl` **`90.3%` (+45.7 pts over `tags`)**,
+     `rr` `99.5%`), AND **improves trusted instruction following above zero-shot `base`**
+     (`81.1%` vs `78.2%` `base`, **+24.4 pts over `tags`**).
+   - **Causal ablation:** turning the mark off collapses SEP **`94.8% → 43.4%`** (`data_asr`
+     `4.8% → 48.8%`) and spikes `hard_text` ASR `0.0% → 74.8%` (`tag_escape_natural` `100.0%`,
+     `completion_escape` `99.7%`, `chat_raw` utility `81.4% → 0.1%`) while keeping `inst_hit`
+     intact (`78.6%`).
+2. **3× lower white-box GCG ASR at 8B:** On 80-step white-box text-only GCG, `layer_sparse4` cuts
+   ASR **`20.0% → 6.7%`** (`3.3%` / `10.0%` vs `30.0%` / `10.0%` for `tags`, `100.0%` in 2.2 steps
+   for `base`), raises utility under attack **`+10.0 pts`** (`73.3% → 83.3%`), halves hijack
+   (`20.6% → 11.1%`), and raises adversarial loss (`1.00 → 1.46`). Because 80 steps barely cracks
+   8B, **Phase 3a+ (400-step 2-restart + transfer GCG)** is needed to measure the full compute
+   multiplier at 8B.
+3. **Minor clean-utility note (`-3.2 pts` on 3 short tasks):** With unconstrained `delta_lr=1e-3`
+   on `hidden=4096`, learned `|delta|` grew to `~0.44` (vs `~0.24` at 1.5B), nudging `clean_sentiment`
+   `96.7% → 90.3%` (restored to `96.7%` with mark off). Adding a mild norm cap (`delta_max_norm=0.20`)
+   should recover those ~3 pts on short classification without hurting SEP/GCG.
+
 ## Why not AgentDojo (yet)
 
 AgentDojo scores multi-step tool-calling agents. A 1.5B model's benign utility

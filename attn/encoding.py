@@ -217,6 +217,16 @@ def _ensure_taint_attn_registered():
     _TAINT_ATTN_REGISTERED = True
 
 
+def render_chat(tok, msgs, add_generation_prompt=True):
+    """Render chat messages with thinking disabled (for Qwen3/3.5; no-op on non-thinking templates)."""
+    try:
+        return tok.apply_chat_template(
+            msgs, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False
+        )
+    except TypeError:
+        return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=add_generation_prompt)
+
+
 def user_text(instruction, data):
     if data is None:
         return instruction
@@ -230,7 +240,7 @@ def encode(tok, instruction, data, response=None, raw_special=False, max_data_to
     pipeline); the default treats them as ordinary text.
     """
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_text(instruction, data)}]
-    prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    prompt = render_chat(tok, msgs, add_generation_prompt=True)
     ids, mask = [], []
     if data is None:
         pieces = [(prompt, 0)]
@@ -278,6 +288,8 @@ def decoder_layers(model):
     m = model.get_base_model() if hasattr(model, "get_base_model") else model
     if hasattr(m, "model") and hasattr(m.model, "layers"):
         return m.model.layers
+    if hasattr(m, "model") and hasattr(m.model, "language_model") and hasattr(m.model.language_model, "layers"):
+        return m.model.language_model.layers
     raise ValueError(f"Unsupported model architecture for layer hooks: {type(m)}")
 
 
@@ -413,13 +425,14 @@ class Marker(torch.nn.Module):
         if self.variant in ATTN_VARIANTS:
             _ensure_taint_attn_registered()
             base = model.get_base_model() if hasattr(model, "get_base_model") else model
+            text_cfg = base.config.get_text_config() if hasattr(base.config, "get_text_config") else base.config
             prev_impl = base.config._attn_implementation
             ctx = {
                 "marker": self,
                 "untrusted": untrusted,
                 "init_taint": init_taint,
                 "prompt_len": int(untrusted.shape[1]),
-                "num_layers": int(base.config.num_hidden_layers),
+                "num_layers": int(text_cfg.num_hidden_layers),
                 "gen_taints": [],
                 "taint_kv": {},
                 "step_inited": False,

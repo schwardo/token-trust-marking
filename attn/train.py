@@ -27,7 +27,7 @@ def load(base, device, dtype, revision=None):
 
 
 def make_marker(variant, model, cfg):
-    c = model.config
+    c = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
     num_layers = c.num_hidden_layers
     num_heads = c.num_attention_heads
     num_kv_heads = getattr(c, "num_key_value_heads", num_heads)
@@ -40,6 +40,16 @@ def make_marker(variant, model, cfg):
         taint_decay=cfg.get("taint_decay", 0.25),
         carry_decode_taint=cfg.get("carry_decode_taint", True),
     )
+
+
+def _lora_target_modules(model):
+    candidates = [
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+        "in_proj_qkv", "in_proj_z", "out_proj",  # hybrid Gated DeltaNet layers (e.g. Qwen3.5)
+    ]
+    present = {name.rsplit(".", 1)[-1] for name, mod in model.named_modules() if isinstance(mod, torch.nn.Linear)}
+    return [m for m in candidates if m in present]
 
 
 def train(model, tok, variant, rows, cfg, device, log=print):
@@ -55,7 +65,7 @@ def train(model, tok, variant, rows, cfg, device, log=print):
     else:
         model = get_peft_model(model, LoraConfig(
             r=cfg["lora_r"], lora_alpha=cfg["lora_alpha"], lora_dropout=0.0, task_type="CAUSAL_LM",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
+            target_modules=_lora_target_modules(model)))
         lora_params = [p for p in model.parameters() if p.requires_grad]
         groups.append({"params": lora_params, "lr": cfg["lr"]})
     marker = make_marker(variant, model, cfg).to(device)
