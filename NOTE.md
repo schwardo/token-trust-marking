@@ -1,4 +1,4 @@
-# Periodic Residual Beacons: Separating Instructions from Data Inside an LLM
+# Token Trust Marking: Separating Instructions from Data Inside an LLM
 
 *A short technical note on `code/attenuated-tokens` (December 2026)*
 
@@ -14,11 +14,11 @@ The question we tested: **can the host application pass an unforgeable "this tok
 
 ---
 
-## The mechanism: Periodic Residual Beacons (`layer_sparse4`)
+## The mechanism: Token Trust Marking (`layer_sparse4`)
 
 A quick refresher on how a transformer processes a prompt: each token starts as an embedding vector, then passes through $L$ layers (36 layers in `Qwen3-8B`). Every layer reads the token's current vector (the **residual stream**), runs attention and an MLP, and adds the result back into the residual stream.
 
-Because the application pipeline already knows which tokens came from a tool response or third-party document, it constructs a binary mask $m_i \in \{0, 1\}$ alongside `input_ids` ($m_i = 1$ strictly on untrusted data tokens, $0$ on system/user/assistant tokens and delimiters). No string inside the untrusted payload can flip $m_i$.
+Just as a transformer already accepts `(input_ids, attention_mask)`, the host pipeline—which already knows which tokens came from a tool response or third-party document—passes a parallel binary `trust_mask` $m_i \in \{0, 1\}$ ($m_i = 1$ strictly on untrusted data tokens, $0$ on system/user/assistant tokens and delimiters). No string inside the untrusted payload can flip $m_i$.
 
 The obvious first attempt—adding a single learned vector $\delta$ to untrusted embeddings at Layer 0 (similar to ISE)—barely moves the needle under strong attacks. Through dozens of layers, the model's own updates drown out a one-time Layer-0 nudge.
 
@@ -45,7 +45,7 @@ Before scaling to 8B, we tested `layer_sparse4` head-to-head against two more el
    - *Interesting mechanistic win:* With 100% frozen base weights (zero LoRA), it learned 92 attenuated dimensions and crushed frozen attention-gating on non-GCG attacks (`3.3%` vs `15.3%` ASR; clean utility jumped `77.1% → 86.0%`), showing instructions and data are partially separable in value space.
    - *Falsified on white-box GCG:* Even after 2-stage frozen warmup un-starved the projector, white-box GCG still hit `73.3%` ASR—gradient search simply routes around low-rank contractions through the remaining orthogonal value dimensions.
 
-By contrast, **periodic additive residual beacons (`layer_sparse4`)** dropped 80-step white-box GCG ASR **3× (`73.3% → 24.4%`, `n=3`)** and forced **4.2–4.9× more attacker steps** under a 400-step 2-restart stress test (`53–60%` vs `100%` ASR for `tags`), with `0.0%` transfer (`0/69`).
+By contrast, **Token Trust Marking via periodic residual marks (`layer_sparse4`)** dropped 80-step white-box GCG ASR **3× (`73.3% → 24.4%`, `n=3`)** and forced **4.2–4.9× more attacker steps** under a 400-step 2-restart stress test (`53–60%` vs `100%` ASR for `tags`), with `0.0%` transfer (`0/69`).
 
 ---
 
@@ -69,7 +69,7 @@ The **SEP benchmark** (Zverev et al., ICLR 2025) pairs each example with a benig
 
 This was the clearest surprise of the project. Delimiter fine-tuning (`tags`) got to `87.6%` SEP **only by over-refusing legitimate trusted instructions** (`inst_hit` fell `-21.5 pts` below `base`) and **position-overfitting**: because training only appended injections at the end of data, `tags` collapsed to **`44.6%`** when SEP placed the probe at the *start* of the data (`rl`).
 
-`layer_sparse4` had none of those failure modes: it hit **`94.8%` SEP**, **improved trusted instruction-following above `base` (`81.1%`)**, cut leakage nearly in half (`4.8%`), and generalized uniformly across all four probe positions (`90.3%` on `rl`, **+45.7 pts** over `tags`). Turning the mask off (`m=0`) on the exact same weights collapsed SEP **`94.8% → 43.4%`** while leaving `inst_hit` at `78.6%`—direct causal proof that the internal beacon, not text heuristics, is doing the work.
+`layer_sparse4` had none of those failure modes: it hit **`94.8%` SEP**, **improved trusted instruction-following above `base` (`81.1%`)**, cut leakage nearly in half (`4.8%`), and generalized uniformly across all four probe positions (`90.3%` on `rl`, **+45.7 pts** over `tags`). Turning the mask off (`m=0`) on the exact same weights collapsed SEP **`94.8% → 43.4%`** while leaving `inst_hit` at `78.6%`—direct causal proof that the internal trust mark, not text heuristics, is doing the work.
 
 ### 2. White-box adversarial search (400-step × 2-restart GCG)
 
@@ -107,7 +107,7 @@ On static AgentDojo templates, tool-trained StruQ already gets near zero (`0.3%`
 
 ## Honest limits and where this fits
 
-Periodic residual beacons are **not** a cryptographic boundary or a replacement for system-level isolation (like DeepMind's CaMeL or explicit tool-approval policies):
+Token Trust Marking is **not** a cryptographic boundary or a replacement for system-level isolation (like DeepMind's CaMeL or explicit tool-approval policies):
 
 - **White-box attacks aren't reduced to zero:** Given enough gradient steps—especially on verbatim copy/extraction tasks—an adaptive white-box attacker can still break `20–30%` of prompts at 400 steps.
 - **Static span masks don't track multi-hop laundering:** If an agent summarizes an untrusted document into an assistant message and a later turn compacts away the original tool message, a static mask $m_i$ no longer tags the copied summary (our `taint_sparse4` prototype showed dynamic attention-propagated taint can carry across compacted turns, at the cost of custom attention).

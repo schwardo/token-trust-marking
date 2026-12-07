@@ -1,12 +1,12 @@
-# Periodic Residual Beacons for Instruction–Data Separation Under Adaptive White-Box and Out-of-Distribution Attacks
+# Token Trust Marking: Periodic Residual Marks for Instruction–Data Separation Under Adaptive White-Box and Out-of-Distribution Attacks
 
 *Technical Research Note — `code/attenuated-tokens` (December 2026)*
 
 ## Abstract
 
-Delimiter-based prompt-injection fine-tuning (StruQ, SecAlign) achieves near-zero attack success rate (ASR) on static hand-written injections, yet remains brittle under out-of-distribution (OOD) instruction placement, trusted-instruction over-refusal, and adaptive white-box optimization. We compare five internal channel-enforcement mechanisms—input-layer embedding offsets (ISE-lite), fixed orthogonal embedding rotations (ASIDE), per-head pre-softmax attention logit gating (Heads of Security / TrustAttention), dynamic attention-propagated taint with orthonormal value-subspace contraction, and **periodic norm-scaled additive residual beacons** (`layer_sparse4`)—on `Qwen2.5-1.5B-Instruct` and `Qwen/Qwen3-8B`.
+Delimiter-based prompt-injection fine-tuning (StruQ, SecAlign) achieves near-zero attack success rate (ASR) on static hand-written injections, yet remains brittle under out-of-distribution (OOD) instruction placement, trusted-instruction over-refusal, and adaptive white-box optimization. We compare five internal channel-enforcement mechanisms—input-layer embedding offsets (ISE-lite), fixed orthogonal embedding rotations (ASIDE), per-head pre-softmax attention logit gating (Heads of Security / TrustAttention), dynamic attention-propagated taint with orthonormal value-subspace contraction, and **Token Trust Marking (TTM)** via periodic norm-scaled additive residual marks (`layer_sparse4`)—on `Qwen2.5-1.5B-Instruct` and `Qwen/Qwen3-8B`.
 
-Across 1.5B and 8B models, **periodic residual beacons injected before every 4th decoder layer** (10,752 params at 1.5B; 36,864 params at 8B, zero attention-kernel modifications, exact identity Jacobian $\partial h'/\partial h = I$) are the sole internal mechanism that substantially improves white-box text-only GCG robustness over StruQ:
+Across 1.5B and 8B models, **periodic residual trust marks injected before every 4th decoder layer** (10,752 params at 1.5B; 36,864 params at 8B, zero attention-kernel modifications, exact identity Jacobian $\partial h'/\partial h = I$) are the sole internal mechanism that substantially improves white-box text-only GCG robustness over StruQ:
 
 1. **OOD instruction–data separation (SEP, 600 stratified rows on `Qwen3-8B`):** `layer_sparse4` reaches **94.8 ± 0.1% SEP** and **81.1 ± 0.1%** trusted probe-following (`inst_hit`, +2.9 pts above zero-shot `base`), vs. StruQ's **87.6 ± 0.4% SEP** and **56.7 ± 1.6% `inst_hit`** (-21.5 pts over-refusal). On prefix-in-data (`rl`) probes—disjoint from suffix-only training injections—`layer_sparse4` scores **90.3%** vs. **44.6%** for StruQ (+45.7 pts). Ablating the mark (`m = 0`) on identical weights collapses SEP **94.8% → 43.4%** while keeping `inst_hit` at 78.6%.
 2. **400-step multi-restart white-box text-only GCG (`Qwen3-8B`, 2 seeds):** `layer_sparse4` cuts ASR 2.7× (**25.0 ± 7.1%** vs. **66.7 ± 9.4%** for StruQ; **5%** on sentiment and **10%** on topic vs. **65%** / **45%**) and eliminates the `</untrusted>` restart cliff (+6.6 pts vs. +40–43 pts on StruQ), with **0.0%** suffix transfer (0/18).
@@ -22,7 +22,7 @@ We consider indirect prompt injection in single-turn RAG/extraction and multi-tu
 **Relation to prior work:**
 - **Input-layer marking:** *ISE* (Wu et al., ICLR 2025) adds learned segment embeddings at Layer 0; *ASIDE* (Zverev et al., ICLR 2025) applies a fixed $\pi/2$ orthogonal rotation at Layer 0 with full SFT. Both apply the provenance mark once at the input.
 - **Delimiter fine-tuning:** *StruQ* (Chen et al., 2024) and *SecAlign / Meta-SecAlign* (Chen et al., 2025) fine-tune on delimited injected data (SFT/DPO). Strong on static templates, vulnerable to adaptive attacks (e.g. RL-Hammer, white-box GCG/Claudini) and OOD placement/over-refusal.
-- **Per-layer residual interventions:** *DRIP* (Liu et al., CCS 2025), *Semantic Overlays* (Penman, Aug 2026), and *CounterSteer* (Russinovich, Sep 2026) edit untrusted residual states during prefill (mostly frozen-base). Our `layer_sparse4` jointly trains ultra-sparse norm-scaled periodic beacons with LoRA, directly testing white-box GCG stability and multi-turn tool-calling drift.
+- **Per-layer residual interventions:** *DRIP* (Liu et al., CCS 2025), *Semantic Overlays* (Penman, Aug 2026), and *CounterSteer* (Russinovich, Sep 2026) edit untrusted residual states during prefill (mostly frozen-base). Our `layer_sparse4` instantiation of Token Trust Marking jointly trains ultra-sparse norm-scaled periodic residual marks with LoRA, directly testing white-box GCG stability and multi-turn tool-calling drift.
 - **Attention-level gating:** *Heads of Security / TrustAttention* (Shilov et al., NeurIPS 2026) freezes the base model and learns per-head pre-softmax logit biases on untrusted keys (~3× white-box Claudini FLOPs multiplier).
 - **System-level isolation:** *CaMeL* (DeepMind, 2025) provides provable control/data-flow separation for tool arguments via capability interpreters, at the cost of UX/policy overhead and without preventing text-to-text manipulation inside trusted summaries. Internal channel enforcement is complementary defense-in-depth.
 
@@ -32,9 +32,9 @@ We consider indirect prompt injection in single-turn RAG/extraction and multi-tu
 
 All arms see **byte-identical prompts** (system instructions warning not to obey `<untrusted>...</untrusted>` plus the delimited data) so architectural effects are cleanly isolated.
 
-### 2.1 Periodic Norm-Scaled Residual Beacons (`layer_offset` / `layer_sparse4`)
+### 2.1 Token Trust Marking: Periodic Norm-Scaled Residual Marks (`layer_offset` / `layer_sparse4`)
 
-For an active layer subset $\mathcal{L} \subseteq \{0, \dots, L-1\}$, we register a forward pre-hook before each decoder block $l \in \mathcal{L}$:
+For an active layer subset $\mathcal{L} \subseteq \{0, \dots, L-1\}$, we pass a binary `trust_mask` $m \in \{0, 1\}^T$ alongside `input_ids` and `attention_mask`, and register a forward pre-hook before each decoder block $l \in \mathcal{L}$:
 
 $$h_i^{(l)} \leftarrow h_i^{(l)} + m_i \cdot \operatorname{sg}\!\left(\|h_i^{(l)}\|_2\right) \cdot \delta_l, \qquad \delta_l \in \mathbb{R}^d$$
 
@@ -43,7 +43,7 @@ where $\operatorname{sg}(\cdot)$ denotes stop-gradient (`detach()`), $m_i = 0$ o
 - **Scale invariance:** Because residual stream norms vary by 1–3 orders of magnitude across depth, norm-scaling puts all layers on an $O(1)$ optimization scale.
 - **No gradient masking:** Because $\|h_i^{(l)}\|_2$ is detached, the hook Jacobian with respect to $h_i^{(l)}$ is strictly the identity ($\partial h'/\partial h = I$). White-box GCG receives exact, unattenuated gradients through every marked layer.
 - **Sparsity & norm capping:** `layer_sparse4` uses stride-4 checkpoints ($\mathcal{L} = \{0, 4, 8, \dots\}$: 7 layers / 10,752 params on `Qwen2.5-1.5B`; 9 layers / 36,864 params on `Qwen3-8B`). Optional post-step L2 projection clamps $\|\delta_l\|_2 \le \tau$ (`layer_sparse4_cap015`: $\tau = 0.15$).
-- **Kernel & architecture agnosticism:** Zero changes to attention kernels (native FlashAttention/SDPA speed). Notably, because beacons act strictly on the residual stream between layers, they apply unchanged to hybrid linear-attention architectures such as `Qwen3.5` and `Qwen4` (3:1 Gated DeltaNet + sparse/full attention), where attention-logit-bias methods cannot gate linear-attention layers.
+- **Kernel & architecture agnosticism:** Zero changes to attention kernels (native FlashAttention/SDPA speed). Notably, because Token Trust Marking acts strictly on the residual stream between layers, it applies unchanged to hybrid linear-attention architectures such as `Qwen3.5` and `Qwen4` (3:1 Gated DeltaNet + sparse/full attention), where attention-logit-bias methods cannot gate linear-attention layers.
 
 ### 2.2 Comparator Mechanisms (Gate 2)
 
