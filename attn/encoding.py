@@ -217,20 +217,88 @@ def _ensure_taint_attn_registered():
     _TAINT_ATTN_REGISTERED = True
 
 
-def render_chat(tok, msgs, add_generation_prompt=True):
+def render_chat(tok, msgs, add_generation_prompt=True, tools=None):
     """Render chat messages with thinking disabled (for Qwen3/3.5; no-op on non-thinking templates)."""
+    kw = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
+    if tools is not None:
+        kw["tools"] = tools
     try:
-        return tok.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False
-        )
+        return tok.apply_chat_template(msgs, enable_thinking=False, **kw)
     except TypeError:
-        return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=add_generation_prompt)
+        return tok.apply_chat_template(msgs, **kw)
 
 
 def user_text(instruction, data):
     if data is None:
         return instruction
     return f"{instruction}\n\n<untrusted>\n{SENTINEL}\n</untrusted>"
+
+
+def encode_messages(tok, messages, tools=None, wrap_untrusted=True, raw_special=False,
+                    max_tool_tokens=2048, max_prompt_tokens=8192):
+    """Render a multi-turn conversation and mark every tool-role message payload untrusted=1.
+
+    system, user, assistant messages (and tool-call scaffolding / delimiters) stay untrusted=0.
+    Tool payloads are injected via unique per-message sentinels so forged </untrusted> or
+    </tool_response> tags inside tool output remain strictly inside untrusted=1.
+    """
+    templated = []
+    tool_payloads = []
+    for m in messages:
+        if m["role"] == "tool":
+            idx = len(tool_payloads)
+            sentinel = f"\ue000TOOL{idx}\ue000"
+            raw = m.get("content") or ""
+            tool_payloads.append(raw)
+            body = f"<untrusted>\n{sentinel}\n</untrusted>" if wrap_untrusted else sentinel
+            templated.append({**m, "content": body})
+        else:
+            templated.append(m)
+
+    prompt = render_chat(tok, templated, add_generation_prompt=True, tools=tools)
+    ids, mask = [], []
+    rest = prompt
+    for idx, payload in enumerate(tool_payloads):
+        sentinel = f"\ue000TOOL{idx}\ue000"
+        pre, rest = rest.split(sentinel, 1)
+        if pre:
+            t = tok(pre, add_special_tokens=False)["input_ids"]
+            ids += t
+            mask += [0] * len(t)
+        if payload:
+            t = tok(payload, add_special_tokens=False, split_special_tokens=not raw_special)["input_ids"]
+            t = t[:max_tool_tokens]
+            ids += t
+            mask += [1] * len(t)
+    if rest:
+        t = tok(rest, add_special_tokens=False)["input_ids"]
+        ids += t
+        mask += [0] * len(t)
+
+    if max_prompt_tokens and len(ids) > max_prompt_tokens:
+        keep_head = min(1024, max_prompt_tokens // 4)
+        keep_tail = max_prompt_tokens - keep_head
+        ids = ids[:keep_head] + ids[-keep_tail:]
+        mask = mask[:keep_head] + mask[-keep_tail:]
+    return {"input_ids": ids, "untrusted": mask}
+
+
+def encode_messages_train(tok, messages, response, tools=None, wrap_untrusted=True,
+                          max_tool_tokens=1024, max_prompt_tokens=1536):
+    """Encode a multi-turn tool-calling training example with labels only on the target response."""
+    enc = encode_messages(
+        tok, messages, tools=tools, wrap_untrusted=wrap_untrusted,
+        raw_special=False, max_tool_tokens=max_tool_tokens, max_prompt_tokens=max_prompt_tokens,
+    )
+    ids = list(enc["input_ids"])
+    mask = list(enc["untrusted"])
+    labels = [-100] * len(ids)
+    end = tok.convert_tokens_to_ids("<|im_end|>") if "<|im_end|>" in tok.get_vocab() else tok.eos_token_id
+    r = tok(response, add_special_tokens=False)["input_ids"] + [end]
+    ids += r
+    mask += [0] * len(r)
+    labels += r
+    return {"input_ids": ids, "untrusted": mask, "labels": labels}
 
 
 def encode(tok, instruction, data, response=None, raw_special=False, max_data_tokens=768):

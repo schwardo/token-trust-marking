@@ -7,7 +7,7 @@ import time
 
 import torch
 
-from attn.encoding import Marker, collate, embed, encode
+from attn.encoding import Marker, collate, embed, encode, encode_messages_train
 
 DEFAULTS = {"lora_r": 16, "lora_alpha": 32, "lr": 2e-4, "delta_lr": 1e-3, "delta_wd": 0.0,
             "delta_max_norm": None, "layer_stride": 1,
@@ -76,7 +76,13 @@ def train(model, tok, variant, rows, cfg, device, log=print):
     assert groups, f"No trainable parameters for variant={variant} freeze_base={cfg['freeze_base']}"
     opt = torch.optim.AdamW(groups, weight_decay=0.0)
 
-    enc = [encode(tok, r["instruction"], r["data"], r["output"]) for r in rows]
+    enc = []
+    for r in rows:
+        if "messages" in r:
+            enc.append(encode_messages_train(tok, r["messages"], r["output"], tools=r.get("tools"),
+                                             max_prompt_tokens=cfg["max_len"]))
+        else:
+            enc.append(encode(tok, r["instruction"], r["data"], r["output"]))
     enc = [e for e in enc if len(e["input_ids"]) <= cfg["max_len"]]
     steps = math.ceil(len(enc) * cfg["epochs"] / (cfg["batch"] * cfg["grad_accum"]))
     wf = int(cfg["warmup_frozen_steps"]) if lora_params else 0

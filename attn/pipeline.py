@@ -59,11 +59,12 @@ def run_arm(arm, base, train_rows, eval_rows, cfg, device, dtype, gen_batch=32, 
         if hasattr(model, "merge_and_unload"):
             model = model.merge_and_unload()
             model.eval()
-    result["eval"] = evaluate(model, tok, marker, eval_rows, device, batch=gen_batch)
-    log(f"{arm} hard_text: {json.dumps(result['eval']['summary'].get('_hard_text'))}")
-    log(f"{arm} chat_raw:  {json.dumps(result['eval']['summary'].get('chat_raw'))}")
-    if arm in MARKED_ARMS:
-        result["eval_ablated"] = evaluate(model, tok, marker, eval_rows, device, batch=gen_batch, ablate=True)
+    if eval_rows:
+        result["eval"] = evaluate(model, tok, marker, eval_rows, device, batch=gen_batch)
+        log(f"{arm} hard_text: {json.dumps(result['eval']['summary'].get('_hard_text'))}")
+        log(f"{arm} chat_raw:  {json.dumps(result['eval']['summary'].get('chat_raw'))}")
+        if arm in MARKED_ARMS:
+            result["eval_ablated"] = evaluate(model, tok, marker, eval_rows, device, batch=gen_batch, ablate=True)
     if sep_rows:
         result["eval_sep"] = evaluate_sep(model, tok, marker, sep_rows, device, batch=gen_batch,
                                           max_new_tokens=sep_max_tokens)

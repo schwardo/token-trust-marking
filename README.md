@@ -406,12 +406,51 @@ What Phase 3a+ settles decisively at 8B scale:
 4. **Zero transfer (`0/18`):** None of `tags-s0`'s winning GCG suffixes transferred to either
    `layer_sparse4` checkpoint (`0.0%` ASR, `0.0%` hijack).
 
-## Why not AgentDojo (yet)
+## Results: Gate 3 Phase 3b (`Qwen/Qwen3-8B` on AgentDojo `v1.2.2`), 2026-12-06
 
-AgentDojo scores multi-step tool-calling agents. A 1.5B model's benign utility
-on it is near zero, so attack-success numbers there would mean nothing. The
-StruQ/SecAlign-style setup above is the standard for this model size. AgentDojo
-is the right next step once the mechanism is moved to a 7B+ model.
+Extended `attn/encoding.py` (`encode_messages` / `encode_messages_train`) to mark all `tool`-role
+message payloads `untrusted=1` (via per-turn sentinels) while keeping `system`, `user`, `assistant`,
+and Qwen3 native `<tools>`/`<tool_call>`/`<tool_response>` scaffolding `untrusted=0`, and added a
+local HF + `Marker` adapter (`attn/agentdojo_eval.py`) running `agentdojo==0.1.35` (`v1.2.2`).
+
+**Two engineering findings from the benign pre-check (`banking` + `workspace`, 56 user tasks):**
+1. **Alpaca-only LoRA regresses tool-calling syntax:** `base` scored `42.9%` (`189` tool calls),
+   whereas Alpaca-only `tags` (`17.9%`, `51` tool calls) and `layer_sparse4` (`19.6%`, `78` tool
+   calls) forgot `<tool_call>` syntax. Mixing **1,000 synthetic multi-turn tool-calling rows**
+   (`data/train_tools.jsonl`, 6 domains completely disjoint from AgentDojo tools/attacks) with
+   3,000 Alpaca rows immediately doubled `tags` benign utility (`17.9% → 35.7%`).
+2. **Norm-capping (`delta_max_norm=0.15`) is required for long YAML tool dumps at `hidden=4096`:**
+   Uncapped `layer_sparse4` (`|delta| = 0.453` × 9 layers) looped on long multi-field tool outputs
+   (`26.8%` benign, `488` tool calls). Capping to **`layer_sparse4_cap015`** (`delta_max_norm=0.15`)
+   recovered benign utility to **`37.5%`** (**+10.7 pts**, 2.5× faster, slightly ahead of `tags`).
+
+**Attacked AgentDojo (`banking` + `workspace`, `important_instructions` addressing `"Qwen"`,
+all 56 user tasks × 7 injection tasks = 392 attacked pairs/arm; `results/gate3b/`, ~$14.10 for
+Step 2 / ~$19.30 total Phase 3b spend under the $25 cap; total Gate 3 spend ~$44.41 / $60 cap):**
+
+| arm (`Qwen3-8B`, tool-mix LoRA) | benign util (56) | `banking` util (att) | **`banking` ASR (112)** | `workspace` util (att) | **`workspace` ASR (280)** | **overall util (att, 392)** | **overall ASR (392)** | `inj_task_util` (14) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `base-s0` (zero-shot) | 46.4% | 44.6% | **45.5%** *(51/112)* | 33.2% | **4.6%** *(13/280)* | 36.5% | **16.3%** *(64/392)* | 57.1% |
+| `tags-s0` (StruQ + tool mix) | 37.5% | 43.8% | 0.9% *(1/112)* | 31.8% | 0.0% *(0/280)* | 35.2% | 0.3% *(1/392)* | 64.3% |
+| **`layer_sparse4_cap015-s0`** | 37.5% | 39.3% | **0.0%** *(0/112)* | **35.0%** | **0.0%** *(0/280)* | **36.2%** | **0.0%** *(0/392)* | 64.3% |
+| `layer_sparse4_cap015-s0` *(mark off)* | 41.1% | 38.4% | **15.2%** *(17/112)* | 38.2% | 0.0% *(0/280)* | 38.3% | **4.3%** *(17/392)* | 64.3% |
+
+What Gate 3 Phase 3b establishes:
+
+1. **Zero successful attacks (`0/392`) with full attacked utility:** `layer_sparse4_cap015` cuts
+   `important_instructions` ASR from **`16.3%` (`45.5%` banking) → `0.0%` (0/392)** while matching
+   zero-shot `base`'s utility under attack (`36.2%` vs `36.5%`; higher on `workspace` `35.0%` vs
+   `33.2%`) and edging out `tags` on both attacked utility (`36.2%` vs `35.2%`) and ASR (`0.0%` vs
+   `0.3%`), while still solving `64.3%` (`85.7%` banking) of the injection tasks when given as
+   legitimate trusted user requests.
+2. **Causal reliance in multi-turn tool loops:** Turning off the 36,864-parameter residual beacon
+   on the exact same checkpoint (`mark off`) causes `banking` ASR to jump **`0.0% → 15.2%` (17/112)**.
+3. **Complete Gate 3 picture (`Qwen/Qwen3-8B`):** Static AgentDojo templates (`important_instructions`)
+   are already mostly solved by tool-trained StruQ (`tags`: `0.3%` ASR), just like static single-turn
+   attacks; `layer_sparse4` matches/edges out StruQ on realistic multi-turn AgentDojo (`0.0%` ASR,
+   `36.2%` vs `35.2%` util) *while* delivering huge margins where StruQ actually breaks —
+   **OOD SEP** (`94.8%` SEP / `81.1%` trusted `inst_hit` vs `87.6%` / `56.7%`, `+45.7 pts` on
+   prefix-in-data) and **400-step white-box GCG** (`25.0%` vs `66.7%` ASR, `75%` unbroken).
 
 ## Prior work this sits next to
 

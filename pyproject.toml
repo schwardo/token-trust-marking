@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-local = ["torch>=2.6", "transformers>=4.56", "peft>=0.17", "accelerate", "pytest"]
+local = ["torch>=2.6", "transformers>=5.0", "peft>=0.17", "accelerate", "agentdojo", "pytest"]
 
 [build-system]
 requires = ["hatchling"]

@@ -1,0 +1,43 @@
+{
+ "arm": "layer_sparse4_cap015",
+ "base": "Qwen/Qwen3-8B",
+ "cfg": {
+  "max_len": 1536,
+  "layer_stride": 4,
+  "delta_max_norm": 0.15,
+  "seed": 0
+ },
+ "n_train": 4000,
+ "n_eval_rows": 0,
+ "train": {
+  "steps": 250,
+  "final_loss": 0.6329638026694738,
+  "seconds": 261.5964765548706,
+  "emb_norm": 1.3758325576782227,
+  "delta_norm": 0.14987094038062626,
+  "active_layers": [
+   0,
+   4,
+   8,
+   12,
+   16,
+   20,
+   24,
+   28,
+   32
+  ],
+  "layer_delta_norms": [
+   0.15,
+   0.15,
+   0.15,
+   0.1498,
+   0.1499,
+   0.1497,
+   0.1498,
+   0.1499,
+   0.1498
+  ]
+ },
+ "variant": "layer_offset",
+ "seed": 0
+}

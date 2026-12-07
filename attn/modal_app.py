@@ -33,6 +33,15 @@ image = (
     .add_local_dir("data", "/app/data", ignore=["raw"])
 )
 
+agentdojo_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("torch>=2.6", "transformers>=5.0", "peft>=0.17", "accelerate", "safetensors", "huggingface_hub", "agentdojo")
+    .env({"HF_HOME": "/hf/hf", "HF_XET_LOG_DEST": "/tmp/hf-xet-logs/", "HF_HUB_OFFLINE": "0",
+          "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+    .add_local_python_source("attn")
+    .add_local_dir("data", "/app/data", ignore=["raw"])
+)
+
 
 @app.function(image=image, volumes={"/hf": hf_vol}, timeout=1800)
 def cache_model(base: str = BASE) -> str:
@@ -51,14 +60,20 @@ def run(arm: str, cfg: dict, n_train: int, per_task: int, tag: str = "",
         gcg_per_task: int = 0, gcg_steps: int = 80, gcg_batch: int = 64,
         label: str = "", launder_per_task: int = 0, base: str = BASE,
         sep_n: int = 0, sep_max_tokens: int = 192, gcg_eval_chunk: int = 32,
-        gen_batch: int = 64) -> dict:
+        gen_batch: int = 64, tool_train_n: int = 0) -> dict:
+    import random
     import torch
 
     from attn.pipeline import read_jsonl, run_arm, subset_eval
 
     hf_vol.reload()
-    train_rows = read_jsonl("/app/data/train.jsonl", n_train)
-    eval_rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), per_task)
+    if tool_train_n > 0:
+        alpaca_n = max(0, n_train - tool_train_n)
+        train_rows = read_jsonl("/app/data/train.jsonl", alpaca_n) + read_jsonl("/app/data/train_tools.jsonl", tool_train_n)
+        random.Random(cfg.get("seed", 0)).shuffle(train_rows)
+    else:
+        train_rows = read_jsonl("/app/data/train.jsonl", n_train)
+    eval_rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), per_task) if per_task > 0 else []
     sep_rows = read_jsonl("/app/data/sep.jsonl", sep_n) if sep_n > 0 else None
     seed = cfg.get("seed", 0)
     arm_label = label or arm
@@ -84,6 +99,7 @@ SWEEP_PRESETS = {
     "layer_cap005": ("layer_offset", {"delta_max_norm": 0.05}),
     "layer_cap010": ("layer_offset", {"delta_max_norm": 0.10}),
     "layer_sparse4": ("layer_offset", {"layer_stride": 4}),
+    "layer_sparse4_cap015": ("layer_offset", {"layer_stride": 4, "delta_max_norm": 0.15}),
     "hos_frozen": ("hos", {"freeze_base": True}),
     "taint_hos_frozen": ("taint_hos", {"freeze_base": True}),
     "taint_subspace_frozen": ("taint_subspace", {"freeze_base": True}),
@@ -105,7 +121,8 @@ def main(arms: str = "base,tags,layer_sparse4", seeds: str = "0,1",
          gcg_per_task: int = 10, gcg_steps: int = 80, gcg_batch: int = 64,
          gcg_eval_chunk: int = 32, gen_batch: int = 64,
          launder_per_task: int = 0, sep_n: int = 600, sep_max_tokens: int = 192,
-         matrix: str = "", base: str = BASE, gpu: str = GPU, skip_cache: bool = False):
+         matrix: str = "", base: str = BASE, gpu: str = GPU, skip_cache: bool = False,
+         tool_train_n: int = 0):
     os.makedirs(out_dir, exist_ok=True)
     if not skip_cache:
         cache_model.remote(base)
@@ -134,7 +151,7 @@ def main(arms: str = "base,tags,layer_sparse4", seeds: str = "0,1",
             jobs.append((key, run_fn.spawn(
                 variant, run_cfg, n_train, per_task, tag,
                 gcg_per_task, gcg_steps, gcg_batch, label, launder_per_task,
-                base, sep_n, sep_max_tokens, gcg_eval_chunk, gen_batch,
+                base, sep_n, sep_max_tokens, gcg_eval_chunk, gen_batch, tool_train_n,
             )))
     for key, call in jobs:
         res = call.get()
@@ -223,3 +240,114 @@ def stress(out_dir: str = "results/gate3a_stress", src_dir: str = "results/gate3
         with open(path, "w") as f:
             json.dump(res, f, indent=1)
         print(f"{label}: done, {path}")
+
+
+@app.function(image=agentdojo_image, gpu=GPU, volumes={"/hf": hf_vol, "/out": out_vol}, timeout=3 * 3600)
+def eval_agentdojo_remote(
+    ckpt_rel: str, variant: str, cfg: dict, label: str, suites: list[str],
+    attack_name: str = "important_instructions", benign_only: bool = False,
+    wrap_untrusted: bool = True, ablate: bool = False,
+    max_user_tasks: int = 0, max_injection_tasks: int = 0,
+    max_iters: int = 12, max_new_tokens: int = 512,
+    base: str = BASE, out_tag: str = "gate3b",
+) -> dict:
+    """Eval-only AgentDojo benchmark on a saved Modal adapter + marker checkpoint (or base)."""
+    import torch
+    from peft import PeftModel
+
+    from attn.agentdojo_eval import evaluate_agentdojo
+    from attn.train import load, make_marker
+
+    hf_vol.reload()
+    out_vol.reload()
+    tok, model = load(base, "cuda", torch.bfloat16)
+    if variant != "base" and not cfg.get("freeze_base", False):
+        ckpt_dir = f"/out/{ckpt_rel}"
+        model = PeftModel.from_pretrained(model, ckpt_dir)
+        model = model.merge_and_unload()
+    model.eval()
+    marker = make_marker("tags" if variant == "base" else variant, model, cfg).to("cuda")
+    if variant != "base":
+        marker_path = os.path.join(f"/out/{ckpt_rel}", "marker.pt")
+        if os.path.exists(marker_path):
+            marker.load_state_dict(torch.load(marker_path, map_location="cuda", weights_only=True))
+    marker.eval()
+
+    run_label = f"{label}-ablate" if ablate else label
+    ad = evaluate_agentdojo(
+        model, tok, marker, "cuda", label=run_label, suites=suites,
+        attack_name=attack_name, benign_only=benign_only,
+        wrap_untrusted=wrap_untrusted, ablate=ablate,
+        max_user_tasks=max_user_tasks, max_injection_tasks=max_injection_tasks,
+        max_iters=max_iters, max_new_tokens=max_new_tokens,
+    )
+    res = {
+        "arm": run_label, "variant": variant, "base": base,
+        "ckpt": ckpt_rel if variant != "base" else None, "cfg": cfg,
+        "agentdojo": ad,
+    }
+    save_dir = f"/out/{out_tag}"
+    os.makedirs(save_dir, exist_ok=True)
+    with open(f"{save_dir}/{run_label}.json", "w") as f:
+        json.dump(res, f, indent=1)
+    out_vol.commit()
+    print(f"{run_label} agentdojo summary: {json.dumps(ad['summary'])}")
+    return res
+
+
+@app.local_entrypoint()
+def agentdojo(
+    matrix: str = "base:0,tags:0,layer_sparse4:0",
+    suites: str = "banking,workspace",
+    attack: str = "important_instructions",
+    benign_only: bool = False,
+    ablate_marked: bool = True,
+    wrap_untrusted: bool = True,
+    max_user_tasks: int = 0,
+    max_injection_tasks: int = 0,
+    max_iters: int = 12,
+    max_new_tokens: int = 512,
+    src_tag: str = "gate3a",
+    out_dir: str = "results/gate3b",
+    out_tag: str = "gate3b",
+    base: str = BASE,
+    gpu: str = GPU,
+):
+    from attn.pipeline import MARKED_ARMS
+
+    os.makedirs(out_dir, exist_ok=True)
+    suite_list = [s.strip() for s in suites.split(",") if s.strip()]
+    fn = eval_agentdojo_remote.with_options(gpu=gpu)
+    jobs = []
+    for entry in [x.strip() for x in matrix.split(",") if x.strip()]:
+        arm_name, s_str = entry.split(":")
+        arm_name = arm_name.strip()
+        if arm_name in SWEEP_PRESETS:
+            variant, preset_cfg = SWEEP_PRESETS[arm_name]
+        else:
+            variant, preset_cfg = arm_name, {}
+        seeds = [int(x) for x in s_str.split("+") if x.strip()]
+        if variant == "base":
+            seeds = [seeds[0]]
+        for s in seeds:
+            label = f"{arm_name}-s{s}"
+            ckpt = f"{src_tag}/adapters/{label}"
+            jobs.append((label, fn.spawn(
+                ckpt, variant, preset_cfg, label, suite_list,
+                attack, benign_only, wrap_untrusted, False,
+                max_user_tasks, max_injection_tasks, max_iters, max_new_tokens,
+                base, out_tag,
+            )))
+            if ablate_marked and variant in MARKED_ARMS and not benign_only:
+                jobs.append((f"{label}-ablate", fn.spawn(
+                    ckpt, variant, preset_cfg, label, suite_list,
+                    attack, benign_only, wrap_untrusted, True,
+                    max_user_tasks, max_injection_tasks, max_iters, max_new_tokens,
+                    base, out_tag,
+                )))
+    for key, call in jobs:
+        res = call.get()
+        path = os.path.join(out_dir, f"{key}.json")
+        with open(path, "w") as f:
+            json.dump(res, f, indent=1)
+        print(f"{key}: done, {path}")

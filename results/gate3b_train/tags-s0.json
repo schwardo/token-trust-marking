@@ -1,0 +1,19 @@
+{
+ "arm": "tags",
+ "base": "Qwen/Qwen3-8B",
+ "cfg": {
+  "max_len": 1536,
+  "seed": 0
+ },
+ "n_train": 4000,
+ "n_eval_rows": 0,
+ "train": {
+  "steps": 250,
+  "final_loss": 0.6331972794156172,
+  "seconds": 290.8129348754883,
+  "emb_norm": 1.3758325576782227,
+  "delta_norm": null
+ },
+ "variant": "tags",
+ "seed": 0
+}
