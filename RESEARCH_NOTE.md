@@ -1,6 +1,6 @@
 # Token Trust Marking: Periodic Residual Marks for Instruction–Data Separation Under Adaptive White-Box and Out-of-Distribution Attacks
 
-*Technical Research Note — `code/attenuated-tokens` (December 2026)*
+*Technical Research Note — [token-trust-marking](https://github.com/schwardo/token-trust-marking) (December 2026)*
 
 ## Abstract
 

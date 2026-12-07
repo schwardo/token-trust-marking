@@ -1,4 +1,15 @@
-# Attenuated tokens: proof of concept
+# Token Trust Marking
+
+Out-of-band provenance inside the transformer: mark untrusted tokens every few layers so LLMs can read data without obeying it.
+
+- **For software engineers:** [NOTE.md](NOTE.md) — plain-English overview, SQL/NX-bit intuition, and headline results.
+- **For ML researchers & security engineers:** [RESEARCH_NOTE.md](RESEARCH_NOTE.md) — exact formulations, 1.5B mechanism ablations, and `Qwen3-8B` SEP / 400-step GCG / AgentDojo results.
+
+*(Originally prototyped as "attenuated tokens"; this repo preserves the full chronological experiment log and saved Modal results across Gates 1–3 below.)*
+
+---
+
+## Original problem framing
 
 The question: can an LLM be given a channel for **untrusted** text (tool output,
 retrieved documents, emails) that the model can *read and use* but cannot be
@@ -80,8 +91,8 @@ modal run attn/modal_app.py                     # 4 arms in parallel on L40S  ($
 python -m attn.report                           # table from results/*.json
 ```
 
-The Modal app reads Qwen2.5-1.5B weights from the `hf-cache` volume's HF cache
-and writes adapters to its own `attenuated-tokens` volume.
+The Modal app caches Hugging Face weights on the `ATTN_HF_VOL` volume (default `hf-cache`)
+and writes adapters/results to `ATTN_OUT_VOL` (default `token-trust-marking`).
 
 ## Results: run 1, 2026-11-11
 

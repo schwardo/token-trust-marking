@@ -1,7 +1,7 @@
 [project]
-name = "attenuated-tokens"
+name = "token-trust-marking"
 version = "0.1.0"
-description = "PoC: mark untrusted spans in the embedding space so injected instructions can inform but not steer an LLM."
+description = "Token Trust Marking: out-of-band periodic residual marks so LLMs can read untrusted data without obeying it."
 requires-python = ">=3.11"
 dependencies = [
     "modal>=1.0",

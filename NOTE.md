@@ -1,6 +1,6 @@
 # Token Trust Marking: Separating Instructions from Data Inside an LLM
 
-*A short technical note on `code/attenuated-tokens` (December 2026)*
+*A short technical note on [token-trust-marking](https://github.com/schwardo/token-trust-marking) (December 2026)*
 
 ## The problem: LLMs don't have parameterized queries
 

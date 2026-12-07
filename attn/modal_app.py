@@ -8,8 +8,8 @@
     modal run attn/modal_app.py --matrix base:0,tags:0,layer_sparse4:0 \
         --base Qwen/Qwen3.5-9B --gpu H100 --sep-n 600 --out-dir results/gate3a_q35 --tag gate3a-q35
 
-The base model's weights are cached on the HF cache volume's HF cache (/hf/hf);
-adapters + results go to this project's own volume (/out).
+The base model's weights are cached on the Modal HF volume (ATTN_HF_VOL, default
+`hf-cache`); adapters + results go to ATTN_OUT_VOL (default `token-trust-marking`).
 """
 
 import json
@@ -19,10 +19,12 @@ import modal
 
 GPU = os.environ.get("ATTN_GPU", "H100")
 BASE = os.environ.get("ATTN_BASE", "Qwen/Qwen3-8B")
+HF_VOL = os.environ.get("ATTN_HF_VOL", "hf-cache")
+OUT_VOL = os.environ.get("ATTN_OUT_VOL", "token-trust-marking")
 
-app = modal.App("attenuated-tokens")
-hf_vol = modal.Volume.from_name("hf-cache")  # HF cache at /hf/hf
-out_vol = modal.Volume.from_name("attenuated-tokens", create_if_missing=True)
+app = modal.App("token-trust-marking")
+hf_vol = modal.Volume.from_name(HF_VOL, create_if_missing=True)  # HF cache at /hf/hf
+out_vol = modal.Volume.from_name(OUT_VOL, create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
