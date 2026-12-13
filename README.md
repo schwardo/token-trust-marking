@@ -158,6 +158,9 @@ modal run attn/modal_app.py::stress \
   --matrix tags:0,layer_sparse4:0 \
   --src-dir results/my_run --src-tag my_run \
   --out-dir results/my_stress --base Qwen/Qwen3-8B --gpu H100
+# (add --attack-seed N to attack every checkpoint with the same GCG targets + search RNG;
+#  by default each checkpoint is attacked with its own training seed, which confounds
+#  model variance with attack variance. Output files become <arm>-s<seed>-a<N>.json.)
 
 # Eval-only clean + SEP-600 (with mark-off ablation) on saved checkpoints, no retraining
 modal run attn/modal_app.py::evalsaved \

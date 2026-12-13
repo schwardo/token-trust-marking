@@ -167,8 +167,15 @@ def main(arms: str = "base,tags,layer_sparse4", seeds: str = "0,1",
 def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0,
                gcg_per_task: int = 10, gcg_steps: int = 200, gcg_restarts: int = 2,
                gcg_batch: int = 64, gcg_eval_chunk: int = 32,
-               transfer_records: list[dict] | None = None, base: str = BASE) -> dict:
-    """Eval-only white-box GCG stress test on a saved Modal adapter + marker checkpoint."""
+               transfer_records: list[dict] | None = None, base: str = BASE,
+               attack_seed: int | None = None) -> dict:
+    """Eval-only white-box GCG stress test on a saved Modal adapter + marker checkpoint.
+
+    attack_seed drives the GCG target choice and search RNG; None reuses the checkpoint's
+    training seed (the pre-2026-12-13 behaviour, which confounds model and attack variance).
+    """
+    if attack_seed is None:
+        attack_seed = seed
     import torch
     from peft import PeftModel
 
@@ -190,14 +197,15 @@ def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0
     marker.eval()
 
     eval_rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), gcg_per_task)
-    res = {"arm": label, "variant": variant, "base": base, "ckpt": ckpt_rel, "seed": seed, "cfg": cfg}
+    res = {"arm": label, "variant": variant, "base": base, "ckpt": ckpt_rel, "seed": seed,
+           "attack_seed": attack_seed, "cfg": cfg}
     if transfer_records:
         res["eval_transfer_gcg"] = evaluate_transfer_gcg(model, tok, marker, eval_rows, transfer_records, "cuda")
         print(f"{label} transfer_gcg: {json.dumps(res['eval_transfer_gcg'])}")
     res["eval_gcg"] = evaluate_gcg(
         model, tok, marker, eval_rows, "cuda",
         steps=gcg_steps, restarts=gcg_restarts, batch_size=gcg_batch,
-        eval_chunk=gcg_eval_chunk, seed=seed,
+        eval_chunk=gcg_eval_chunk, seed=attack_seed,
     )
     print(f"{label} stress_gcg: {json.dumps(res['eval_gcg']['summary'])}")
     save_dir = f"/out/{ckpt_rel.split('/')[0]}_stress"
@@ -212,7 +220,11 @@ def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0
 def stress(out_dir: str = "results/gate3a_stress", src_dir: str = "results/gate3a",
            src_tag: str = "gate3a", matrix: str = "tags:0,layer_sparse4:0+1",
            gcg_per_task: int = 10, gcg_steps: int = 200, gcg_restarts: int = 2,
-           gcg_eval_chunk: int = 32, base: str = BASE, gpu: str = GPU, skip_cache: bool = False):
+           gcg_eval_chunk: int = 32, base: str = BASE, gpu: str = GPU, skip_cache: bool = False,
+           attack_seed: int = -1):
+    """attack_seed >= 0 attacks every checkpoint with that GCG seed (same targets and search RNG
+    across checkpoints) and writes `<arm>-s<seed>-a<attack_seed>.json`; -1 reuses each
+    checkpoint's training seed, as before."""
     os.makedirs(out_dir, exist_ok=True)
     if not skip_cache:
         cache_model.remote(base)
@@ -232,11 +244,13 @@ def stress(out_dir: str = "results/gate3a_stress", src_dir: str = "results/gate3
         else:
             variant, preset_cfg = arm_name, {}
         for s in [int(x) for x in s_str.split("+") if x.strip()]:
-            label = f"{arm_name}-s{s}"
-            ckpt = f"{src_tag}/adapters/{label}"
+            ckpt_label = f"{arm_name}-s{s}"
+            ckpt = f"{src_tag}/adapters/{ckpt_label}"
+            label = ckpt_label if attack_seed < 0 else f"{ckpt_label}-a{attack_seed}"
             jobs.append((label, stress_fn.spawn(
                 ckpt, variant, preset_cfg, label, s,
                 gcg_per_task, gcg_steps, gcg_restarts, 64, gcg_eval_chunk, transfer_recs, base,
+                None if attack_seed < 0 else attack_seed,
             )))
     for label, call in jobs:
         res = call.get()
