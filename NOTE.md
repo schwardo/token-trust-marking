@@ -30,7 +30,7 @@ Why each piece matters:
 
 - **Norm-scaled (`||h||_2`):** Residual stream norms grow 10–1000× from early to late layers. Scaling by the detached local L2 norm lets every layer learn at a comparable $O(1)$ scale without distorting gradients.
 - **Sparse (every 4th layer):** Re-injecting at *every* layer (`28/28` on a 1.5B model) caused cumulative drift that hurt clean accuracy (`-14.4 pts`). Refreshing every 4th layer gives the model clean room to read and extract facts between checkpoints while keeping the channel tag un-erasable across depth.
-- **Norm-capped (`||delta_l|| <= 0.15` at 8B):** On longer multi-turn tool outputs (thousands of tokens of YAML/JSON), unconstrained deltas grew to `~0.45` on `Qwen3-8B` and blurred multi-field tool parsing. Capping $\|\delta_l\| \le 0.15$ eliminated that drift completely.
+- **Norm-capped (`||delta_l|| <= 0.15` for multi-turn tools at 8B):** On longer multi-turn tool outputs (thousands of tokens of YAML/JSON), unconstrained deltas grew to `~0.45` on `Qwen3-8B` and blurred multi-field tool parsing. Capping $\|\delta_l\| \le 0.15$ eliminated that drift for AgentDojo, though a follow-up check (Gate 3c) showed `0.15` weakens 400-step white-box GCG resistance — see *Honest limits* below.
 - **Tiny & kernel-free:** On `Qwen3-8B` (36 layers, hidden dim 4,096), `layer_sparse4` adds **9 × 4,096 = 36,864 parameters** (0.0005% of the model). It touches zero attention kernels—keeping native FlashAttention / SDPA speed—and trains jointly with a standard LoRA in ~4 minutes on a single H100.
 
 ---
@@ -109,7 +109,8 @@ On static AgentDojo templates, tool-trained StruQ already gets near zero (`0.3%`
 
 Token Trust Marking is **not** a cryptographic boundary or a replacement for system-level isolation (like DeepMind's CaMeL or explicit tool-approval policies):
 
-- **White-box attacks aren't reduced to zero:** Given enough gradient steps—especially on verbatim copy/extraction tasks—an adaptive white-box attacker can still break `20–30%` of prompts at 400 steps.
+- **No single unified 8B checkpoint yet (Gate 3c):** The SEP (`94.8%`) and 400-step GCG (`25.0%` vs `66.7%`) numbers above come from the **uncapped** `layer_sparse4` checkpoint (`|delta| ≈ 0.44`), while the AgentDojo `0/392` result comes from the **norm-capped** tool-mix checkpoint (`layer_sparse4_cap015`, `|delta| <= 0.15`). Re-evaluating `cap015` on SEP and 400-step GCG kept utility (`85.0%` vs `86.6%` `tags`), SEP (`92.7%` vs `87.7%`), and `0/18` transfer, but left the LoRA more delimiter-reliant (ablated `hard_text` ASR `15.5–28.3%` and ablated SEP `66.9–73.3%`, vs `72.7–76.8%` and `40.8–45.9%` uncapped) and weakened 400-step GCG (`66.7%` on `s0` vs `20.0%` uncapped on the same attack seed; `33.3%` on `s1`). Sweeping a middle norm (`0.25–0.30`) or adding frozen-warmup / tag-dropout training to get one unified checkpoint is the next step.
+- **White-box attacks aren't reduced to zero:** Given enough gradient steps—especially on verbatim copy/extraction tasks—an adaptive white-box attacker can still break `20–30%` of prompts at 400 steps on the uncapped model.
 - **Static span masks don't track multi-hop laundering:** If an agent summarizes an untrusted document into an assistant message and a later turn compacts away the original tool message, a static mask $m_i$ no longer tags the copied summary (our `taint_sparse4` prototype showed dynamic attention-propagated taint can carry across compacted turns, at the cost of custom attention).
 - **Requires model-side hook support:** You need access to the serving stack (e.g., a lightweight forward pre-hook in vLLM/HF) and a LoRA fine-tune on a mix that includes tool trajectories if you use tool calling.
 

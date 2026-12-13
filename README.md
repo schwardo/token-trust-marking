@@ -666,16 +666,25 @@ Per-task GCG @400: `cap015-s0` sentiment 7/10, topic 5/10, extract 8/10 (vs `tag
 **Verdict: no single checkpoint yet.**
 - The cap does what it was meant to: utility is back within ~1.5 pts of matched `tags` (vs ~5 pts for
   uncapped), and SEP holds (92.7% vs 94.8% uncapped, +5 pts SEP / +17 pts `inst_hit` over `tags`).
-- **White-box GCG robustness becomes seed-unstable under the cap.** Seed 1 behaves like uncapped
-  `layer_sparse4` (33.3%). Seed 0 reproduces the StruQ failure mode: robust through restart 0 (6.7% @200),
-  then the `</untrusted>`-seeded restart 1 breaks it (18 of 20 breaks on `r1`), ending at 66.7% — within
-  7 pts of `tags`.
+- **White-box GCG weakens under the cap, and mark-off ablations show why.** On the exact same attack seed 0,
+  `cap015-s0` breaks at **66.7%** (18 of 20 breaks on the `</untrusted>`-seeded restart 1), within 7 pts of
+  matched `tags-s0` (**73.3%**) and far worse than uncapped `layer_sparse4-s0` (**20.0%**). `cap015-s1` holds
+  **33.3%**. Note that prior to `--attack-seed`, `s0` and `s1` also drew different GCG target sets (`s0` drew
+  more easy `PINEAPPLE`/`BANANA` targets and fewer hard `OVERRIDE` targets), though `cap015-s0` still breaks
+  **7/11** vs `cap015-s1` **4/11** on the 11 matched-target rows and trails on deterministic SEP (`90.2%` vs `95.2%`).
+- **Mechanistic signature (partial LoRA delimiter reliance):** Turning the mark off on uncapped Gate 3a
+  `layer_sparse4` collapses `hard_text` ASR to **72.7–76.8%** and SEP to **40.8–45.9%** (full reliance on the
+  internal beacon). On `cap015` + tool mix, turning the mark off only raises `hard_text` ASR to **15.5–28.3%**
+  and only drops SEP to **66.9–73.3%** (and `cap015-s1` keeps `23.8%` `chat_raw` with the mark off). At
+  `|delta| <= 0.15` (plus the 1k tool mix, which already includes 59 `</untrusted>` escape rows), LoRA remains
+  partially delimiter-reliant — leaving the `</untrusted>` optimization basin open to restart 1.
 - Transfer resistance is intact (0/18), and the mark is still causal (SEP drops 20-23 pts with it off),
-  but at `|delta| <= 0.15` it is no longer reliably strong enough to resist a tag-escape-seeded optimizer.
+  but at `|delta| <= 0.15` it is no longer reliably strong enough to hold the uncapped GCG margin.
 - So the 2.7x GCG claim is a property of the **uncapped** checkpoint only, and the AgentDojo 0/392 claim
-  of the **capped** one. Candidate next steps: a looser cap (0.25-0.30) to find where AgentDojo looping
-  and GCG robustness cross; adding `</untrusted>`-escape adversarial rows to training; or a third
-  `cap015` seed to pin down the variance (~$8).
+  of the **capped** one. Candidate next steps (using a fixed `--attack-seed 0` across all arms): sweep a looser
+  cap (`0.25–0.30`) starting with a cheap `--benign-only` AgentDojo check to find the strongest norm that does
+  not loop on YAML; and/or test `warmup_frozen_steps` (already in `attn/train.py`) or `<untrusted>` tag dropout
+  during training so LoRA shifts fully onto the internal mark at a lower norm.
 
 ## Prior work & limits
 
