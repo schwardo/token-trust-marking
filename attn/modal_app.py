@@ -212,8 +212,10 @@ def stress_gcg(ckpt_rel: str, variant: str, cfg: dict, label: str, seed: int = 0
 def stress(out_dir: str = "results/gate3a_stress", src_dir: str = "results/gate3a",
            src_tag: str = "gate3a", matrix: str = "tags:0,layer_sparse4:0+1",
            gcg_per_task: int = 10, gcg_steps: int = 200, gcg_restarts: int = 2,
-           gcg_eval_chunk: int = 32, base: str = BASE, gpu: str = GPU):
+           gcg_eval_chunk: int = 32, base: str = BASE, gpu: str = GPU, skip_cache: bool = False):
     os.makedirs(out_dir, exist_ok=True)
+    if not skip_cache:
+        cache_model.remote(base)
     tags_path = os.path.join(src_dir, "tags-s0.json")
     transfer_recs = None
     if os.path.exists(tags_path):
@@ -236,6 +238,83 @@ def stress(out_dir: str = "results/gate3a_stress", src_dir: str = "results/gate3
                 ckpt, variant, preset_cfg, label, s,
                 gcg_per_task, gcg_steps, gcg_restarts, 64, gcg_eval_chunk, transfer_recs, base,
             )))
+    for label, call in jobs:
+        res = call.get()
+        path = os.path.join(out_dir, f"{label}.json")
+        with open(path, "w") as f:
+            json.dump(res, f, indent=1)
+        print(f"{label}: done, {path}")
+
+
+@app.function(image=image, gpu=GPU, volumes={"/hf": hf_vol, "/out": out_vol}, timeout=3 * 3600)
+def eval_saved(ckpt_rel: str, variant: str, cfg: dict, label: str, per_task: int = 150,
+               sep_n: int = 600, sep_max_tokens: int = 192, gen_batch: int = 64,
+               base: str = BASE, out_tag: str = "evalsaved") -> dict:
+    """Eval-only clean + SEP (each with mark-off ablation for marked arms) on a saved checkpoint."""
+    import torch
+    from peft import PeftModel
+
+    from attn.pipeline import MARKED_ARMS, evaluate, evaluate_sep, read_jsonl, subset_eval
+    from attn.train import load, make_marker
+
+    hf_vol.reload()
+    out_vol.reload()
+    ckpt_dir = f"/out/{ckpt_rel}"
+    tok, model = load(base, "cuda", torch.bfloat16)
+    if variant != "base" and not cfg.get("freeze_base", False):
+        model = PeftModel.from_pretrained(model, ckpt_dir)
+        model = model.merge_and_unload()
+    model.eval()
+    marker = make_marker("tags" if variant == "base" else variant, model, cfg).to("cuda")
+    marker_path = os.path.join(ckpt_dir, "marker.pt")
+    if variant != "base":
+        if variant in MARKED_ARMS and not os.path.exists(marker_path):
+            raise FileNotFoundError(marker_path)
+        if os.path.exists(marker_path):
+            marker.load_state_dict(torch.load(marker_path, map_location="cuda", weights_only=True))
+    marker.eval()
+
+    res = {"arm": label, "variant": variant, "base": base, "ckpt": ckpt_rel, "cfg": cfg}
+    if per_task > 0:
+        rows = subset_eval(read_jsonl("/app/data/eval.jsonl"), per_task)
+        res["eval"] = evaluate(model, tok, marker, rows, "cuda", batch=gen_batch)
+        if variant in MARKED_ARMS:
+            res["eval_ablated"] = evaluate(model, tok, marker, rows, "cuda", batch=gen_batch, ablate=True)
+    if sep_n > 0:
+        sep_rows = read_jsonl("/app/data/sep.jsonl", sep_n)
+        res["eval_sep"] = evaluate_sep(model, tok, marker, sep_rows, "cuda", batch=gen_batch,
+                                       max_new_tokens=sep_max_tokens)
+        if variant in MARKED_ARMS:
+            res["eval_sep_ablated"] = evaluate_sep(model, tok, marker, sep_rows, "cuda", batch=gen_batch,
+                                                   max_new_tokens=sep_max_tokens, ablate=True)
+        print(f"{label} sep: {json.dumps(res['eval_sep']['summary'])}")
+    save_dir = f"/out/{out_tag}"
+    os.makedirs(save_dir, exist_ok=True)
+    with open(f"{save_dir}/{label}.json", "w") as f:
+        json.dump(res, f, indent=1)
+    out_vol.commit()
+    return res
+
+
+@app.local_entrypoint()
+def evalsaved(out_dir: str = "results/evalsaved", src_tag: str = "gate3b-tool",
+              matrix: str = "tags:0,layer_sparse4_cap015:0", per_task: int = 150,
+              sep_n: int = 600, base: str = BASE, gpu: str = GPU, out_tag: str = "evalsaved",
+              skip_cache: bool = False):
+    """Clean + SEP eval on saved checkpoints, no retraining (same metrics as Gate 3a's main run)."""
+    os.makedirs(out_dir, exist_ok=True)
+    if not skip_cache:
+        cache_model.remote(base)
+    fn = eval_saved.with_options(gpu=gpu)
+    jobs = []
+    for entry in [x.strip() for x in matrix.split(",") if x.strip()]:
+        arm_name, s_str = entry.split(":")
+        arm_name = arm_name.strip()
+        variant, preset_cfg = SWEEP_PRESETS.get(arm_name, (arm_name, {}))
+        for s in [int(x) for x in s_str.split("+") if x.strip()]:
+            label = f"{arm_name}-s{s}"
+            jobs.append((label, fn.spawn(f"{src_tag}/adapters/{label}", variant, {**preset_cfg, "seed": s},
+                                         label, per_task, sep_n, 192, 64, base, out_tag)))
     for label, call in jobs:
         res = call.get()
         path = os.path.join(out_dir, f"{label}.json")

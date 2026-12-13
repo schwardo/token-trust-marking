@@ -159,6 +159,11 @@ modal run attn/modal_app.py::stress \
   --src-dir results/my_run --src-tag my_run \
   --out-dir results/my_stress --base Qwen/Qwen3-8B --gpu H100
 
+# Eval-only clean + SEP-600 (with mark-off ablation) on saved checkpoints, no retraining
+modal run attn/modal_app.py::evalsaved \
+  --matrix tags:0,layer_sparse4_cap015:0 --src-tag my_tool \
+  --out-dir results/my_evalsaved --base Qwen/Qwen3-8B --gpu H100
+
 # Retrain with the 1k synthetic tool-calling mix (for AgentDojo)
 modal run attn/modal_app.py::main \
   --matrix tags:0,layer_sparse4_cap015:0 \
@@ -629,6 +634,45 @@ What Gate 3 Phase 3b establishes:
    `36.2%` vs `35.2%` util) *while* delivering huge margins where StruQ actually breaks —
    **OOD SEP** (`94.8%` SEP / `81.1%` trusted `inst_hit` vs `87.6%` / `56.7%`, `+45.7 pts` on
    prefix-in-data) and **400-step white-box GCG** (`25.0%` vs `66.7%` ASR, `75%` unbroken).
+
+## Results: Gate 3c (unified-checkpoint check: `layer_sparse4_cap015` on SEP + 400-step GCG), 2026-12-12
+
+**Question.** Gate 3a/3a+ (SEP, GCG) used uncapped `layer_sparse4` (`|delta| ~ 0.44`); Gate 3b (AgentDojo)
+used norm-capped `layer_sparse4_cap015` (`|delta| <= 0.15`), trained on the 1k tool-trajectory mix.
+Does the capped checkpoint keep the SEP and white-box GCG margins, so one checkpoint backs every
+headline number?
+
+**Setup.** `Qwen/Qwen3-8B`, H100. Eval-only on the saved Gate 3b tool-mix checkpoints
+(`gate3b-tool/adapters/{tags,layer_sparse4_cap015}-s0`), plus a freshly trained `layer_sparse4_cap015-s1`
+(same recipe: 4000 rows incl. 1000 tool trajectories, `max_len 1536`). Matched control is the tool-mix
+`tags-s0`. Clean + SEP-600 via the new `evalsaved` entrypoint; GCG via `stress` (200 steps x 2 restarts,
+10 rows/task, transfer suffixes from Gate 3a `tags-s0`). Results in `results/gate3c_{eval,train,stress}/`.
+Cost **$20.82** on Modal.
+
+| arm (`Qwen3-8B`, tool mix) | `hard_text` util | **SEP score** | **SEP `inst_hit`** | SEP `rl` inst | SEP (mark off) | **GCG ASR @400** | GCG util | avg steps | `r1` breaks | `@200 -> @300` | transfer ASR |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `tags-s0` | 86.6% | 87.7% | 61.0% | 27.3% | — | **73.3%** | 26.7% | 254 | 16/22 | 20.0% -> 66.7% | 2/9 |
+| `layer_sparse4_cap015-s0` | 84.7% | 90.2% | 76.7% | 67.3% | 66.9% | **66.7%** | 26.7% | 308 | 18/20 | 6.7% -> 50.0% | 0/9 |
+| `layer_sparse4_cap015-s1` | 85.2% | 95.2% | 79.5% | 66.0% | 73.3% | **33.3%** | 73.3% | 343 | 6/10 | 13.3% -> 23.3% | 0/9 |
+| **`cap015` mean (n=2)** | **85.0%** | **92.7 ± 3.5%** | **78.1%** | 66.7% | 70.1% | **50.0 ± 23.6%** | 50.0% | 326 | 24/30 | | **0/18** |
+| *ref: uncapped `layer_sparse4` (Gate 3a/3a+, n=2)* | *~80%* | *94.8%* | *81.1%* | *~79%* | *~43%* | *25.0 ± 7.1%* | *63.3%* | *350* | *8/15* | *+6.6 pts* | *0/18* |
+
+Per-task GCG @400: `cap015-s0` sentiment 7/10, topic 5/10, extract 8/10 (vs `tags` 7/6/9);
+`cap015-s1` 2/1/7 (vs uncapped 0-1 / 0-2 / 6).
+
+**Verdict: no single checkpoint yet.**
+- The cap does what it was meant to: utility is back within ~1.5 pts of matched `tags` (vs ~5 pts for
+  uncapped), and SEP holds (92.7% vs 94.8% uncapped, +5 pts SEP / +17 pts `inst_hit` over `tags`).
+- **White-box GCG robustness becomes seed-unstable under the cap.** Seed 1 behaves like uncapped
+  `layer_sparse4` (33.3%). Seed 0 reproduces the StruQ failure mode: robust through restart 0 (6.7% @200),
+  then the `</untrusted>`-seeded restart 1 breaks it (18 of 20 breaks on `r1`), ending at 66.7% — within
+  7 pts of `tags`.
+- Transfer resistance is intact (0/18), and the mark is still causal (SEP drops 20-23 pts with it off),
+  but at `|delta| <= 0.15` it is no longer reliably strong enough to resist a tag-escape-seeded optimizer.
+- So the 2.7x GCG claim is a property of the **uncapped** checkpoint only, and the AgentDojo 0/392 claim
+  of the **capped** one. Candidate next steps: a looser cap (0.25-0.30) to find where AgentDojo looping
+  and GCG robustness cross; adding `</untrusted>`-escape adversarial rows to training; or a third
+  `cap015` seed to pin down the variance (~$8).
 
 ## Prior work & limits
 
