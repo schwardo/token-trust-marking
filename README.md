@@ -689,6 +689,6 @@ Per-task GCG @400: `cap015-s0` sentiment 7/10, topic 5/10, extract 8/10 (vs `tag
 ## Prior work & limits
 
 See [NOTE.md](NOTE.md) (software-engineer summary) and [RESEARCH_NOTE.md](RESEARCH_NOTE.md)
-(full literature comparison against StruQ, SecAlign, ISE, ASIDE, DRIP, Semantic Overlays,
-CounterSteer, Heads of Security / TrustAttention, and CaMeL, plus current limitations and
-open research directions).
+(full literature comparison against Instruction Hierarchy, StruQ, SecAlign, ISE, ASIDE,
+DRIP, Semantic Overlays, CounterSteer, Heads of Security / TrustAttention, and CaMeL,
+plus current limitations and open research directions).
